@@ -189,3 +189,45 @@ test('each user has their own calendars and the shared calendar follows the admi
   expect((await alice('/session')).status).toBe(401);
   expect((await again('/session')).status).toBe(200);
 });
+
+test('shared editors manage additional calendars and signed-in readers can subscribe', async () => {
+  const editor = await session({ sub: 'editor', name: 'Editor', groups: ['calendar-users', 'calendar-admins'] });
+  const otherEditor = await session({ sub: 'other-editor', name: 'Other editor', groups: ['calendar-users', 'calendar-admins'] });
+  const reader = await session({ sub: 'reader', name: 'Reader', groups: ['calendar-users'] });
+  const create = { method: 'POST', body: JSON.stringify({ name: 'Operations', personal: false }) };
+
+  expect((await reader('/calendars', create)).status).toBe(403);
+  const response = await editor('/calendars', create);
+  expect(response.status).toBe(201);
+  const calendar = await response.json();
+  expect(calendar).toMatchObject({ name: 'Operations', personal: false, writable: true });
+  const path = '/calendars/' + calendar.id;
+  const events = '/events?calendar=' + calendar.id;
+  const feed = at(new URL(calendar.feed_url).pathname);
+
+  expect((await (await reader('/calendars')).json()).calendars).toContainEqual({ ...calendar, writable: false });
+  expect((await reader(events, { method: 'POST', body: event('Denied') })).status).toBe(403);
+  const rename = { method: 'PATCH', body: JSON.stringify({ name: 'Team operations' }) };
+  expect((await reader(path, rename)).status).toBe(403);
+  expect((await reader(path, { method: 'DELETE' })).status).toBe(403);
+  expect(await (await otherEditor(path, rename)).json()).toMatchObject({ id: calendar.id, name: 'Team operations' });
+
+  const added = await otherEditor(events, { method: 'POST', body: event('Operations meeting') });
+  expect(added.status).toBe(201);
+  const { id } = await added.json();
+  expect((await (await reader(events)).json()).events).toEqual([expect.objectContaining({ id })]);
+  expect(await (await fetch(feed)).text()).toContain('SUMMARY:Operations meeting');
+  expect(await (await fetch(at(`/feeds/${feedToken}.ics`))).text()).not.toContain('Operations meeting');
+
+  const admin = { Authorization: 'Bearer ' + adminToken };
+  expect((await fetch(at('/api/v1' + events), { headers: admin })).status).toBe(404);
+  expect((await fetch(at(`/api/v1/events/${id}`), { headers: admin })).status).toBe(404);
+  expect((await fetch(at('/api/v1/calendars'), {
+    ...create, headers: { ...admin, 'Content-Type': 'application/json' },
+  })).status).toBe(403);
+
+  expect((await otherEditor(path, { method: 'DELETE' })).status).toBe(204);
+  expect((await reader(events)).status).toBe(404);
+  expect((await reader(`/events/${id}`)).status).toBe(404);
+  expect((await fetch(feed)).status).toBe(404);
+});

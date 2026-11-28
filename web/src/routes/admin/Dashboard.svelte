@@ -39,7 +39,7 @@
   <h2>Getting started</h2>
   <ol class="muted">
     <li>Upload a PDF under <a href="/admin/templates">Templates</a> and place text, date, number, select and signature fields on it — or start from a copy of an existing template.</li>
-    <li>Use sections to split a form into parts that can be filled later (e.g. one section per equipment hand-out).</li>
+    <li>Use the Hand-out log category to add entries after completion, with one section per hand-out.</li>
     <li>Create an API key under <a href="/admin/settings">API & export</a> and configure the Discord bot with it.</li>
     <li>Or <a href="/admin/import">import</a> existing templates and signed documents from DocuSeal.</li>
   </ol>

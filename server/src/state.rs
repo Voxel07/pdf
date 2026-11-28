@@ -85,6 +85,15 @@ impl AppState {
             db_path.display()
         );
         sqlx::raw_sql(include_str!("schema.sql")).execute(&pool).await.context("creating the database schema")?;
+        let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+        let has_category: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM pragma_table_info('templates') WHERE name = 'category')")
+            .fetch_one(&mut *tx).await?;
+        if !has_category {
+            sqlx::query("ALTER TABLE templates ADD COLUMN category TEXT NOT NULL DEFAULT 'standard' CHECK (category IN ('standard', 'handout'))")
+                .execute(&mut *tx).await.context("adding template categories")?;
+        }
+        tx.commit().await?;
+        crate::activity::move_connection_errors(&pool).await.context("updating calendar connection history")?;
         let workers = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(2).max(2);
         let state = Self {
             pool,

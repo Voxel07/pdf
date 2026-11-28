@@ -28,11 +28,6 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      # The admin Events page imports calendar/src/lib, and Vite resolves those files against
-      # calendar/tsconfig.json, which extends @tsconfig/svelte from calendar/node_modules.
-      - name: Install calendar dependencies
-        working-directory: calendar
-        run: bun install --frozen-lockfile
       - name: Check and build the web app
         working-directory: web
         run: |

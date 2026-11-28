@@ -5,6 +5,7 @@ CREATE TABLE IF NOT EXISTS templates (
     slug          TEXT NOT NULL UNIQUE,
     name          TEXT NOT NULL,
     description   TEXT NOT NULL DEFAULT '',
+    category      TEXT NOT NULL DEFAULT 'standard' CHECK (category IN ('standard', 'handout')),
     validity_days INTEGER,
     page_count    INTEGER NOT NULL,
     pdf_sha256    TEXT NOT NULL,

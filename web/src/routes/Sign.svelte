@@ -13,6 +13,7 @@
     template: { name: string; description: string; page_count: number; fields: Field[]; sections: Section[] };
     person_name: string;
     status: string;
+    can_edit: boolean;
     completed_at: string | null;
     valid_until: string | null;
     values: Record<string, { value: string; display?: string | null; image?: string | null; round_id: number }>;
@@ -89,19 +90,23 @@
     }
   }
 
+  function editableSections(f: FormData) {
+    if (!f.can_edit) return [];
+    return f.template.sections.filter((s) => !f.sections[s.id]?.done
+      && f.template.fields.some((field) => field.section === s.id && !field.autofill));
+  }
+
   async function loadForm(f: FormData) {
     form = f;
+    const open = editableSections(f);
     const act: Record<number, boolean> = {};
-    for (const s of f.template.sections) {
-      if (!f.sections[s.id]?.done && s.required) act[s.id] = true;
+    for (const s of open) {
+      if (s.required) act[s.id] = true;
     }
     // if all required sections are done, pre-select the first open optional one
-    if (Object.keys(act).length === 0) {
-      const first = f.template.sections.find((s) => !f.sections[s.id]?.done);
-      if (first) act[first.id] = true;
-    }
+    if (Object.keys(act).length === 0 && open[0]) act[open[0].id] = true;
     active = act;
-    const editable = f.template.fields.filter((field) => !f.values[field.id] && !f.sections[field.section]?.done);
+    const editable = f.template.fields.filter((field) => !f.values[field.id] && open.some((s) => s.id === field.section));
     input = signerPrefill(editable, f.person_name, sessionStorage.getItem(`pdfsign_zip_${token}`) ?? '');
     if (!doc) doc = await loadPdf(`${base}/template.pdf`, { 'x-session': session });
     phase = 'form';
@@ -109,12 +114,13 @@
 
   const sections = $derived(form?.template.sections ?? []);
   const doneSections = $derived(sections.filter((s) => form?.sections[s.id]?.done));
-  const openSections = $derived(sections.filter((s) => !form?.sections[s.id]?.done));
+  const openSections = $derived(form ? editableSections(form) : []);
   const openRequired = $derived(openSections.filter((s) => s.required));
   const openOptional = $derived(openSections.filter((s) => !s.required));
   const visibleOptional = $derived(openOptional.slice(0, Math.max(showOptional, openOptional.findLastIndex((s) => active[s.id]) + 1)));
   const fieldsOf = (sid: number) => (form?.template.fields ?? []).filter((f) => f.section === sid);
-  const isEditable = (f: Field) => !!active[f.section] && !form?.sections[f.section]?.done && !f.autofill;
+  const canFill = (f: Field) => !!form?.can_edit && !form.sections[f.section]?.done && !f.autofill;
+  const isEditable = (f: Field) => canFill(f) && !!active[f.section];
 
   function autofillPreview(f: Field) {
     if (f.autofill === 'person_name') return form?.person_name ?? '';
@@ -130,11 +136,8 @@
   }
 
   function focusField(f: Field) {
-    if (!isEditable(f)) {
-      if (!form?.sections[f.section]?.done && !f.autofill) {
-        active[f.section] = true;
-      } else return;
-    }
+    if (!canFill(f)) return;
+    active[f.section] = true;
     if (f.type === 'signature') {
       padFor = f;
       return;
@@ -158,6 +161,7 @@
   const activeCount = $derived(openSections.filter((s) => active[s.id]).length);
 
   async function submit() {
+    if (!form?.can_edit || submitting) return;
     submitError = '';
     const missing = missingRequired();
     if (missing.length) {
@@ -255,8 +259,9 @@
                 class="box"
                 class:filled={!!stored}
                 class:editable={isEditable(f)}
-                class:openable={!stored && !f.autofill && !isEditable(f)}
+                class:openable={!stored && canFill(f) && !isEditable(f)}
                 class:required={f.required}
+                tabindex={canFill(f) ? 0 : -1}
                 style={boxStyle(f)}
                 style:font-size="{fs}cqw"
                 title={f.name}
@@ -362,11 +367,11 @@
             {#if submitError}<div class="error">{submitError}</div>{/if}
             <p class="small muted">By submitting, you confirm the entries above and agree that your hand-drawn signature is legally binding. Submitted sections cannot be changed afterwards.</p>
             <button class="primary" style="width:100%" onclick={submit} disabled={submitting || activeCount === 0}>
-              {submitting ? 'Submitting…' : form.status === 'pending' ? 'Sign & submit' : 'Submit additions'}
+              {submitting ? 'Submitting…' : form.status === 'pending' ? 'Sign & submit' : 'Submit hand-out entries'}
             </button>
           </div>
         {:else}
-          <div class="card"><p class="muted">All sections of this document are complete.</p></div>
+          <div class="card"><p class="muted">{form.status === 'completed' ? 'This document is complete.' : 'No fields are available to fill in.'}</p></div>
         {/if}
       </aside>
     </div>

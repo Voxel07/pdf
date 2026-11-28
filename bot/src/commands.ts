@@ -25,7 +25,7 @@ export function commandHelp(staff: boolean, signing: boolean, events: boolean, i
     '**Events · Authentik login**',
     '!event list · Browse events.',
     '!event create · Schedule an event.',
-    '!event show <id> · View and RSVP.',
+    '!event show <id> · View an event.',
     '!event edit <id> · Update an event.',
     '!event cancel <id> · Review and cancel an event.',
   );

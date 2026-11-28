@@ -50,10 +50,9 @@ impl AppError {
 
 impl IntoResponse for AppError {
     fn into_response(self) -> Response {
-        // Internal failures carry database, file and upstream details that clients must not
-        // see; staff find them in the activity log (see `activity::record_errors`).
+        // Log internal details for staff and return a generic error to the client.
         let message = if self.status == StatusCode::INTERNAL_SERVER_ERROR {
-            "Internal server error. Staff can find the details in the activity log."
+            "Internal server error. Staff can find the details in pdfsign."
         } else {
             self.message.as_str()
         };

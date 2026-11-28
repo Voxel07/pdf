@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onMount } from 'svelte';
+  import { onMount, tick } from 'svelte';
   import { request, SignInRequired } from './lib/api';
   import { dateKey, eventsOnDay, isoFromInput, localDate, localInput, monthDays, moveDay } from './lib/dates';
   import type { CalendarEvent, CalendarInfo, EventInput, UiSessionInfo } from './lib/events';
@@ -7,6 +7,7 @@
   import { nextTheme, theme } from './lib/theme.svelte';
 
   const SELECTED_KEY = 'diy-calendar-selected';
+  const EVENT_LINK_KEY = 'diy-calendar-event-link';
   const today = dateKey(new Date());
   const monthLabel = new Intl.DateTimeFormat(undefined, { month: 'long', year: 'numeric' });
   const dayLabel = new Intl.DateTimeFormat(undefined, { weekday: 'long', month: 'long', day: 'numeric' });
@@ -47,13 +48,14 @@
   let form = $state({ title: '', location: '', description: '', allDay: false, start: '', end: '' });
   let saving = $state(false);
   let editorError = $state('');
-  let confirmDelete = $state(false);
+  let confirmation = $state<'delete' | 'cancel'>();
   let createRequest = $state<{ body: string; key: string; calendar: string }>();
   let copied = $state(false);
   let toast = $state<{ id: number; message: string }>();
   let toastId = 0;
 
   let newCalendarName = $state('');
+  let newCalendarShared = $state(false);
   let renaming = $state<{ id: string; name: string }>();
   let removing = $state<string>();
   let managerError = $state('');
@@ -96,11 +98,19 @@
 
   async function loadSession() {
     try {
+      const link = new URLSearchParams(location.search || sessionStorage.getItem(EVENT_LINK_KEY) || '');
+      const linkedCalendar = link.get('calendar');
+      if (location.search && linkedCalendar === 'shared') sessionStorage.setItem(EVENT_LINK_KEY, location.search);
       session = await request<UiSessionInfo>('/session');
       phase = 'ready';
-      const saved = localStorage.getItem(SELECTED_KEY);
+      sessionStorage.removeItem(EVENT_LINK_KEY);
+      const saved = linkedCalendar === 'shared' ? linkedCalendar : localStorage.getItem(SELECTED_KEY);
       const fallback = session.calendars.find((calendar) => calendar.personal) ?? session.calendars[0];
       await openCalendar(session.calendars.some((calendar) => calendar.id === saved) ? saved! : fallback.id);
+      if (linkedCalendar === 'shared' && !loadError && calendarId === linkedCalendar) {
+        await tick();
+        openEventLink(link);
+      }
     } catch (error) {
       if (!handle(error)) {
         phase = 'signed-out';
@@ -109,7 +119,28 @@
     }
   }
 
+  function openEventLink(link: URLSearchParams) {
+    const action = link.get('action');
+    const id = link.get('event');
+    if (!id) {
+      if (action === 'create') {
+        if (writable) openEditor();
+        else notify('Editing access is required to create events');
+      }
+      return;
+    }
+    const event = events.find((item) => item.id === id);
+    if (!event) {
+      notify('Event not found');
+      return;
+    }
+    select(event.all_day ? event.starts_at : dateKey(new Date(event.starts_at)));
+    openEditor(event);
+    if (action === 'cancel' && writable && event.status !== 'cancelled') confirmation = 'cancel';
+  }
+
   async function openCalendar(id: string) {
+    if (calendarId !== id) events = [];
     calendarId = id;
     localStorage.setItem(SELECTED_KEY, id);
     loadError = '';
@@ -221,7 +252,7 @@
     }
     createRequest = undefined;
     editorError = '';
-    confirmDelete = false;
+    confirmation = undefined;
     editor?.showModal();
     if (!event) queueMicrotask(() => document.getElementById('event-title')?.focus());
   }
@@ -282,23 +313,36 @@
     }
   }
 
-  async function deleteEvent() {
-    if (!editing || saving) return;
+  async function removeEvent(action: 'delete' | 'cancel') {
+    if (!editing || saving || !writable) return;
     const { id, revision, title } = editing;
     saving = true;
     editorError = '';
     try {
-      await request('/events/' + id, {
-        method: 'DELETE',
+      const saved = await request<CalendarEvent | undefined>('/events/' + id, {
+        method: action === 'delete' ? 'DELETE' : 'PATCH',
+        body: action === 'cancel' ? JSON.stringify({ status: 'cancelled' }) : undefined,
         headers: { 'If-Match': `"${revision}"` },
       });
-      events = events.filter((event) => event.id !== id);
-      notify(`“${title}” deleted`);
+      events = saved ? events.map((event) => event.id === id ? saved : event) : events.filter((event) => event.id !== id);
+      notify(`“${title}” ${action === 'delete' ? 'deleted' : 'cancelled'}`);
       editor?.close();
     } catch (error) {
       if (!handle(error)) editorError = (error as Error).message;
     } finally {
       saving = false;
+    }
+  }
+
+  async function copyEventLink(id: string) {
+    const url = new URL('/', location.origin);
+    url.searchParams.set('calendar', 'shared');
+    url.searchParams.set('event', id);
+    try {
+      await navigator.clipboard.writeText(url.href);
+      notify('Event link copied');
+    } catch {
+      editorError = 'Could not copy the event link.';
     }
   }
 
@@ -319,6 +363,7 @@
 
   function openManager() {
     newCalendarName = '';
+    newCalendarShared = false;
     renaming = undefined;
     removing = undefined;
     managerError = '';
@@ -342,11 +387,13 @@
     event.preventDefault();
     const name = newCalendarName.trim();
     if (!name) return;
+    const personal = !newCalendarShared;
     void manage(
-      () => request<CalendarInfo>('/calendars', { method: 'POST', body: JSON.stringify({ name }) }),
+      () => request<CalendarInfo>('/calendars', { method: 'POST', body: JSON.stringify({ name, personal }) }),
       async (created) => {
-        session!.calendars = [...session!.calendars, created];
+        session!.calendars = [...session!.calendars, created].sort((a, b) => Number(a.personal) - Number(b.personal));
         newCalendarName = '';
+        newCalendarShared = false;
         await openCalendar(created.id);
         notify(`Calendar “${created.name}” created`);
       },
@@ -553,20 +600,26 @@
         <textarea id="event-description" bind:value={form.description} maxlength="4000" rows="3"></textarea>
       </fieldset>
       {#if editorError}<p class="error" role="alert">{editorError}</p>{/if}
+      {#if editing && calendarId === 'shared' && !confirmation}
+        <button type="button" class="small" onclick={() => editing && void copyEventLink(editing.id)}>Copy event link</button>
+      {/if}
       {#if !writable}
         <div class="dialog-actions">
           <button type="button" onclick={() => editor?.close()}>Close</button>
         </div>
-      {:else if confirmDelete}
-        <p class="delete-prompt">Delete this event from the calendar?</p>
+      {:else if confirmation}
+        <p class="delete-prompt">{confirmation === 'delete' ? 'Delete this event from the calendar?' : 'Mark this event as cancelled?'}</p>
         <div class="dialog-actions">
-          <button type="button" disabled={saving} onclick={() => { confirmDelete = false; }}>Keep event</button>
-          <button type="button" class="danger" disabled={saving} onclick={deleteEvent}>Delete event</button>
+          <button type="button" disabled={saving} onclick={() => { confirmation = undefined; }}>Keep event</button>
+          <button type="button" class="danger" disabled={saving} onclick={() => confirmation && void removeEvent(confirmation)}>{confirmation === 'delete' ? 'Delete event' : 'Cancel event'}</button>
         </div>
       {:else}
         <div class="dialog-actions">
-          {#if editing}<button type="button" class="ghost delete" disabled={saving} onclick={() => { confirmDelete = true; }}>Delete</button>{/if}
-          <button type="button" disabled={saving} onclick={() => editor?.close()}>Cancel</button>
+          {#if editing}<button type="button" class="ghost delete" disabled={saving} onclick={() => { confirmation = 'delete'; }}>Delete</button>{/if}
+          {#if editing?.status === 'scheduled'}
+            <button type="button" class="ghost" disabled={saving} onclick={() => { confirmation = 'cancel'; }}>Cancel event</button>
+          {/if}
+          <button type="button" disabled={saving} onclick={() => editor?.close()}>Close</button>
           <button type="submit" class="primary" disabled={saving}>{saving ? 'Saving…' : editing ? 'Save changes' : 'Create event'}</button>
         </div>
       {/if}
@@ -586,7 +639,7 @@
 
   <dialog bind:this={manager} aria-labelledby="manager-title" class="manager">
     <h2 id="manager-title">Calendars</h2>
-    <p>Only you can see your own calendars. The shared calendar is visible to everyone who signs in.</p>
+    <p>Shared calendars are visible to everyone who signs in. Personal calendars are visible only to you.</p>
     <ul class="calendar-list">
       {#each session.calendars as calendar (calendar.id)}
         <li>
@@ -606,11 +659,12 @@
               {calendar.name}
               {#if calendar.id === calendarId}<span class="badge accent">Open</span>{/if}
             </button>
-            {#if calendar.personal}
+            {#if !calendar.personal}
+              <span class="badge">{calendar.writable ? 'Shared' : 'Shared · view only'}</span>
+            {/if}
+            {#if calendar.id !== 'shared' && calendar.writable}
               <button class="small ghost" disabled={managerBusy} onclick={() => { renaming = { id: calendar.id, name: calendar.name }; removing = undefined; }}>Rename</button>
               <button class="small ghost delete" disabled={managerBusy} onclick={() => { removing = calendar.id; renaming = undefined; }}>Delete</button>
-            {:else}
-              <span class="badge">{calendar.writable ? 'Shared' : 'Shared · view only'}</span>
             {/if}
           {/if}
         </li>
@@ -622,6 +676,9 @@
         <input id="new-calendar" bind:value={newCalendarName} maxlength="80" placeholder="e.g. Work" required />
         <button type="submit" class="primary" disabled={managerBusy}>Create</button>
       </div>
+      {#if session.user.shared_editor}
+        <label class="checkbox"><input type="checkbox" bind:checked={newCalendarShared} /> Shared with everyone who can sign in</label>
+      {/if}
     </form>
     {#if managerError}<p class="error" role="alert">{managerError}</p>{/if}
     <div class="dialog-actions">

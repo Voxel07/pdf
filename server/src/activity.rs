@@ -102,7 +102,7 @@ pub async fn list(pool: &SqlitePool, f: &Filter) -> sqlx::Result<Vec<Entry>> {
     let like = f.q.as_deref().map(str::trim).filter(|q| !q.is_empty()).map(|q| format!("%{q}%"));
     sqlx::query_as(
         "SELECT * FROM activity_log
-         WHERE level IN (?1, ?2, ?3)
+         WHERE category <> 'connection' AND level IN (?1, ?2, ?3)
            AND (?4 IS NULL OR category = ?4)
            AND (?5 IS NULL OR message LIKE ?5 OR actor LIKE ?5)
            AND (?6 IS NULL OR id < ?6)
@@ -119,6 +119,24 @@ pub async fn list(pool: &SqlitePool, f: &Filter) -> sqlx::Result<Vec<Entry>> {
     .await
 }
 
+pub async fn connection_errors(pool: &SqlitePool) -> sqlx::Result<Vec<Entry>> {
+    sqlx::query_as("SELECT * FROM activity_log WHERE category = 'connection' ORDER BY id DESC LIMIT 100")
+        .fetch_all(pool).await
+}
+
+pub async fn move_connection_errors(pool: &SqlitePool) -> sqlx::Result<()> {
+    sqlx::query(
+        "UPDATE activity_log SET category = 'connection', message =
+            CASE WHEN message GLOB '* /api/events/calendar/* failed: *'
+                 THEN substr(message, 1, instr(message, ' /api/events/calendar/') - 1) || ' /api/events/calendar/. failed: ' ||
+                      substr(message, instr(message, ' failed: ') + length(' failed: '))
+                 ELSE message END
+         WHERE category = 'server' AND (message GLOB '* /api/events/* failed: *'
+            OR message GLOB '* /api/admin/events failed: *' OR message GLOB '* /api/admin/events/* failed: *')",
+    ).execute(pool).await?;
+    Ok(())
+}
+
 /// Message of a failed request, attached to the response by `AppError::into_response`.
 #[derive(Clone)]
 pub struct FailedRequest(pub String);
@@ -126,19 +144,28 @@ pub struct FailedRequest(pub String);
 /// Hides signing link tokens (long alphanumeric segments) in a request path. Record IDs are
 /// UUIDs (with dashes) and stay readable.
 fn redact_path(path: &str) -> String {
+    if path.starts_with("/api/events/calendar/") {
+        return "/api/events/calendar/.".into();
+    }
     path.split('/')
         .map(|seg| if seg.len() >= 12 && seg.chars().all(|c| c.is_ascii_alphanumeric()) { "…" } else { seg })
         .collect::<Vec<_>>()
         .join("/")
 }
 
-/// Records every request that ended in a server error (5xx) in the activity log.
+/// Records failed requests for signing activity or integration status.
 pub async fn record_errors(State(state): State<AppState>, req: Request, next: Next) -> Response {
-    let what = format!("{} {}", req.method(), redact_path(req.uri().path()));
+    let path = req.uri().path();
+    let category = if path.starts_with("/api/events/") || path == "/api/admin/events" || path.starts_with("/api/admin/events/") {
+        "connection"
+    } else {
+        "server"
+    };
+    let what = format!("{} {}", req.method(), redact_path(path));
     let res = next.run(req).await;
     if res.status().is_server_error() {
         let detail = res.extensions().get::<FailedRequest>().map(|f| f.0.clone()).unwrap_or_else(|| res.status().to_string());
-        error(&state.pool, "server", None, format!("{what} failed: {detail}")).await;
+        error(&state.pool, category, None, format!("{what} failed: {detail}")).await;
     }
     res
 }

@@ -139,7 +139,9 @@ test('existing events move to the shared calendar and pdfsign never sees persona
       expect(store.page(null, 10, 0).events.map((row) => row.title)).toEqual(['Old']);
       expect(() => store.getDetail(event.id)).toThrow('Event not found.');
       expect(() => store.edit(event.id, SHARED, { ...input, revision: 0 }, false, '"0"', true)).toThrow('Event not found.');
-      expect(store.renderFeed('pdfsign events', 'https://sign.example.com')).not.toContain('Private');
+      const feed = store.renderFeed('pdfsign events', { pdfsign: true, publicUrl: 'https://calendar.example.com' });
+      expect(feed).not.toContain('Private');
+      expect(feed.replace(/\r\n /g, '')).toContain('URL;VALUE=URI:https://calendar.example.com/?calendar=shared&event=00000000-0000-4000-8000-000000000001');
       // only the shared calendar feeds webhooks
       expect(store.nextDelivery(Date.now() + 1000)).toBeNull();
       store.snapshot(join(dir, 'copy.sqlite'));
@@ -149,6 +151,44 @@ test('existing events move to the shared calendar and pdfsign never sees persona
     const copy = new Database(join(dir, 'copy.sqlite'));
     expect(copy.query('SELECT count(*) AS n FROM ui_sessions').get()).toEqual({ n: 0 });
     copy.close();
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('upgrading the calendar database preserves personal calendars and stores new shared ones', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'diy-calendar-shared-upgrade-'));
+  const file = join(dir, 'calendar.sqlite');
+  const owner = 'first-user';
+  const personalId = crypto.randomUUID();
+  try {
+    const old = new Database(file);
+    old.exec('CREATE TABLE calendars (id TEXT PRIMARY KEY NOT NULL, owner TEXT NOT NULL, name TEXT NOT NULL, created_at TEXT NOT NULL)');
+    old.query('INSERT INTO calendars VALUES (?, ?, ?, ?)').run(personalId, owner, 'Existing personal', '2026-01-01T00:00:00.000Z');
+    old.close();
+
+    const store = openCalendar(file, true);
+    let sharedId: string;
+    try {
+      expect(store.findStoredCalendar(personalId)).toMatchObject({ is_shared: 0 });
+      expect(store.visibleCalendars('another-user')).toEqual([]);
+      sharedId = store.createCalendar(owner, 'Additional shared', true).id;
+      const input = parseEvent({ title: 'Shared meeting', starts_at: '2099-04-01', ends_at: '2099-04-02', all_day: true });
+      store.create(input, null, sharedId);
+      expect(store.page(null, 10, 0).events).toEqual([]);
+      expect(store.nextDelivery(Date.now() + 1000)).toBeNull();
+    } finally {
+      store.close();
+    }
+
+    const reopened = openCalendar(file, true);
+    try {
+      expect(reopened.visibleCalendars('another-user').map(({ id }) => id)).toEqual([sharedId]);
+      expect(reopened.ownCalendars(owner).map(({ id }) => id)).toEqual([personalId]);
+      expect(reopened.list(sharedId).map(({ title }) => title)).toEqual(['Shared meeting']);
+    } finally {
+      reopened.close();
+    }
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

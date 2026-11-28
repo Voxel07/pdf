@@ -6,13 +6,13 @@ use axum::extract::{Extension, Path, Request};
 use axum::http::{HeaderMap, Method, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{any, get, put};
+use axum::routing::{any, get};
 use axum::{Json, Router};
 use serde_json::Value;
 
-use crate::auth::{AdminUser, SessionUser};
+use crate::auth::AdminUser;
 use crate::state::AppState;
-use crate::util::{AppError, AppResult, sha256_hex};
+use crate::util::{AppError, AppResult};
 
 #[derive(Clone)]
 struct Calendar {
@@ -84,10 +84,11 @@ pub fn disabled_router() -> Router<AppState> {
 
 pub fn router(state: &AppState) -> Router<AppState> {
     let calendar = Calendar::from_state(state);
+    let removed = any(|| async { AppError::not_found("Events are managed in the calendar app") });
     Router::new()
-        .route("/api/admin/events", get(session_list).post(session_create))
-        .route("/api/admin/events/{id}", get(session_detail).put(session_update))
-        .route("/api/admin/events/{id}/rsvp", put(session_rsvp))
+        .route("/api/admin/events", removed.clone())
+        .route("/api/admin/events/{id}", removed.clone())
+        .route("/api/admin/events/{id}/rsvp", removed)
         .route("/api/admin/events/credentials", get(list_credentials).post(issue_credential))
         .route("/api/admin/events/credentials/{id}", axum::routing::delete(revoke_credential))
         .route("/api/events/v1/events", get(integration_list).post(integration_create))
@@ -104,31 +105,41 @@ async fn private_cache(request: Request, next: Next) -> Response {
     response
 }
 
-async fn health(Extension(calendar): Extension<Calendar>) -> AppResult<StatusCode> {
-    let Some(origin) = calendar.origin.as_ref() else {
-        tracing::warn!("calendar health: CALENDAR_URL is not set");
-        return Err(unavailable());
-    };
-    if calendar.token.as_deref().is_none_or(str::is_empty) {
-        tracing::warn!("calendar health: CALENDAR_PDFSIGN_TOKEN is not set in pdfsign");
-        return Err(unavailable());
+async fn check_connection(calendar: &Calendar) -> Result<(), String> {
+    if calendar.origin.is_none() {
+        return Err("CALENDAR_URL is not set in pdfsign.".into());
     }
-    let response = calendar.request(Method::GET, "health")?.send().await.map_err(|e| {
-        tracing::warn!("calendar health: cannot reach {origin}: {:#}", anyhow::Error::from(e.without_url()));
+    if calendar.token.as_deref().is_none_or(str::is_empty) {
+        return Err("CALENDAR_PDFSIGN_TOKEN is not set in pdfsign.".into());
+    }
+    let response = calendar.request(Method::GET, "health").map_err(|e| e.message)?
+        .send().await.map_err(|e| {
+            let message = if e.is_timeout() { "The calendar did not respond in time." } else { "pdfsign could not reach the calendar." };
+            message.to_owned()
+        })?;
+    match response.status() {
+        StatusCode::NO_CONTENT => Ok(()),
+        StatusCode::NOT_FOUND => Err("The calendar did not recognize the service endpoint. Check that CALENDAR_PDFSIGN_TOKEN matches in both services.".into()),
+        status => Err(format!("The calendar returned HTTP {status}.")),
+    }
+}
+
+pub async fn connection_status(state: &AppState) -> (&'static str, Option<String>) {
+    if !state.cfg.events_enabled {
+        return ("disabled", None);
+    }
+    match check_connection(&Calendar::from_state(state)).await {
+        Ok(()) => ("connected", None),
+        Err(detail) => ("unavailable", Some(detail)),
+    }
+}
+
+async fn health(Extension(calendar): Extension<Calendar>) -> AppResult<StatusCode> {
+    check_connection(&calendar).await.map_err(|detail| {
+        tracing::warn!("calendar health: {detail}");
         unavailable()
     })?;
-    match response.status() {
-        StatusCode::NO_CONTENT => Ok(StatusCode::NO_CONTENT),
-        // the calendar answers 404 to an unknown or missing pdfsign token
-        StatusCode::NOT_FOUND => {
-            tracing::warn!("calendar health: {origin} rejected the service token; set the same CALENDAR_PDFSIGN_TOKEN in pdfsign and the calendar");
-            Err(unavailable())
-        }
-        status => {
-            tracing::warn!("calendar health: {origin} answered HTTP {status}");
-            Err(unavailable())
-        }
-    }
+    Ok(StatusCode::NO_CONTENT)
 }
 
 fn event_token(headers: &HeaderMap) -> AppResult<&str> {
@@ -146,13 +157,6 @@ fn valid_id(id: &str) -> AppResult<String> {
     uuid::Uuid::parse_str(id).map(|id| id.to_string()).map_err(|_| AppError::not_found("Event not found"))
 }
 
-fn require_staff(user: &crate::auth::User) -> AppResult<()> {
-    if !user.is_staff() {
-        return Err(AppError::new(StatusCode::FORBIDDEN, "forbidden", "Signing staff access is required to change events"));
-    }
-    Ok(())
-}
-
 fn with_query(request: reqwest::RequestBuilder, uri: &axum::http::Uri) -> AppResult<reqwest::RequestBuilder> {
     let (client, request) = request.build_split();
     let mut request = request.map_err(|_| unavailable())?;
@@ -165,33 +169,6 @@ fn create_request(mut request: reqwest::RequestBuilder, headers: &HeaderMap, bod
         request = request.header("Idempotency-Key", key);
     }
     request.json(&body)
-}
-
-async fn session_list(SessionUser(user): SessionUser, Extension(calendar): Extension<Calendar>, request: Request) -> AppResult<Response> {
-    let upstream = calendar.request(Method::GET, "session/events")?.header("X-Pdfsign-User", sha256_hex(&user.sub));
-    forward(with_query(upstream, request.uri())?).await
-}
-
-async fn session_detail(SessionUser(user): SessionUser, Extension(calendar): Extension<Calendar>, Path(id): Path<String>) -> AppResult<Response> {
-    forward(calendar.request(Method::GET, &format!("session/events/{}", valid_id(&id)?))?
-        .header("X-Pdfsign-User", sha256_hex(&user.sub))).await
-}
-
-async fn session_create(SessionUser(user): SessionUser, Extension(calendar): Extension<Calendar>, headers: HeaderMap, Json(body): Json<Value>) -> AppResult<Response> {
-    require_staff(&user)?;
-    let request = calendar.request(Method::POST, "session/events")?.header("X-Pdfsign-User", sha256_hex(&user.sub));
-    forward(create_request(request, &headers, body)).await
-}
-
-async fn session_update(SessionUser(user): SessionUser, Extension(calendar): Extension<Calendar>, Path(id): Path<String>, Json(body): Json<Value>) -> AppResult<Response> {
-    require_staff(&user)?;
-    forward(calendar.request(Method::PUT, &format!("session/events/{}", valid_id(&id)?))?
-        .header("X-Pdfsign-User", sha256_hex(&user.sub)).json(&body)).await
-}
-
-async fn session_rsvp(SessionUser(user): SessionUser, Extension(calendar): Extension<Calendar>, Path(id): Path<String>, Json(body): Json<Value>) -> AppResult<Response> {
-    forward(calendar.request(Method::PUT, &format!("session/events/{}/rsvp", valid_id(&id)?))?
-        .header("X-Pdfsign-User", sha256_hex(&user.sub)).json(&body)).await
 }
 
 async fn integration_list(Extension(calendar): Extension<Calendar>, request: Request) -> AppResult<Response> {

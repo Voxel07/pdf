@@ -27,6 +27,7 @@ export async function handlePdfsign(
   store: CalendarStore,
   json: (data: unknown, status?: number) => Response,
   requestJson: (request: Request) => Promise<unknown>,
+  publicUrl?: string,
 ) {
   const { pathname, searchParams } = new URL(request.url);
   const { method } = request;
@@ -37,8 +38,7 @@ export async function handlePdfsign(
     if (store.findCredential(digest(feed[1]))?.scope !== 'calendar') {
       throw new HttpError(404, 'Calendar feed not found.', 'not_found');
     }
-    const origin = requiredHeader(request, 'X-Pdfsign-Public-Url');
-    return new Response(store.renderFeed('pdfsign events', origin), {
+    return new Response(store.renderFeed('pdfsign events', { pdfsign: true, publicUrl }), {
       headers: { 'Content-Type': 'text/calendar; charset=utf-8' },
     });
   }

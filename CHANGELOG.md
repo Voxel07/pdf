@@ -7,6 +7,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.0.6]
+
+### Upgrading
+
+- Set `CALENDAR_PUBLIC_URL` to the standalone calendar's public URL in the bot's environment when `EVENTS_ENABLED=true`.
+- Existing PDF templates default to **Standard**. Set equipment templates to **Hand-out log** to keep adding entries after completion.
+
+### Added
+
+- DIY Calendar supports additional shared calendars. Users with shared editing access can create, rename, and delete them. Every signed-in user can view them and subscribe to their individual iCalendar feeds.
+- Recipients can add unsigned sections to a completed **Hand-out log** through the same signing link or QR code. Staff can open **Add hand-out entry** from the document page. Each addition has its own audit entry, and signed sections stay locked.
+- The **Status** page in pdfsign shows the live calendar API connection and recent failures. Existing connection failures move to Status on upgrade, including errors previously counted on the dashboard.
+
+### Changed
+
+- Discord `!event` commands and event links in existing integration feeds open the standalone calendar. The bot checks connectivity through the pdfsign API.
+- Completed **Standard** PDFs are read-only.
+
+### Removed
+
+- The pdfsign event pages, including the RSVP and event credential screens, and the `OIDC_EVENT_GROUP` setting. Configure calendar sign-in groups in DIY Calendar.
+
 ## [0.0.5] - 2026-11-26
 
 ### Added
@@ -165,7 +187,8 @@ These actions require the admin role.
 - authentik (OIDC) login with admin and staff roles, and a bot API with API tokens.
 - Discord bot.
 
-[Unreleased]: https://github.com/Voxel07/pdf/compare/0.0.4...HEAD
+[0.0.6]: https://github.com/Voxel07/pdf/compare/0.0.5...HEAD
+[0.0.5]: https://github.com/Voxel07/pdf/compare/0.0.4...0.0.5
 [0.0.4]: https://github.com/Voxel07/pdf/compare/0.0.3...0.0.4
 [0.0.3]: https://github.com/Voxel07/pdf/compare/0.0.2...0.0.3
 [0.0.2]: https://github.com/Voxel07/pdf/compare/0.0.1...0.0.2

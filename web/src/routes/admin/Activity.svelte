@@ -81,7 +81,7 @@
     <input class="grow" style="flex:1;width:auto" placeholder="Search messages and users" bind:value={q} />
     <label class="inline"><input type="checkbox" bind:checked={auto} /> auto-refresh</label>
   </div>
-  <p class="small muted" style="margin:8px 0 0">Shows what staff, signers, the bot and background jobs (imports, exports, backups) did, plus every server error. The newest 5000 entries are kept.</p>
+  <p class="small muted" style="margin:8px 0 0">Signing activity includes documents, templates, and related administrative work.</p>
 </div>
 {#if error}<div class="error">{error}</div>{/if}
 <div class="card">

@@ -37,7 +37,6 @@ pub struct OidcConfig {
     pub scopes: String,
     pub admin_group: String,
     pub staff_group: String,
-    pub event_group: Option<String>,
     pub discovery: OnceCell<Discovery>,
     /// The provider's signing keys and when they were fetched.
     pub jwks: std::sync::Arc<std::sync::Mutex<Option<(std::time::Instant, Vec<Value>)>>>,
@@ -195,7 +194,7 @@ impl FromRequestParts<AppState> for SessionUser {
     type Rejection = AppError;
     async fn from_request_parts(parts: &mut Parts, state: &AppState) -> Result<Self, Self::Rejection> {
         match session_user(state, &parts.headers).await? {
-            Some(user) if user.is_staff() || (state.cfg.events_enabled && user.role == "attendee") => Ok(Self(user)),
+            Some(user) if user.is_staff() => Ok(Self(user)),
             _ => Err(AppError::unauthorized()),
         }
     }
@@ -513,21 +512,15 @@ async fn callback(State(st): State<AppState>, headers: HeaderMap, Query(q): Quer
         "admin"
     } else if groups.iter().any(|g| g == &cfg.staff_group) {
         "staff"
-    } else if st.cfg.events_enabled && cfg.event_group.as_ref().is_some_and(|group| groups.contains(group)) {
-        "attendee"
     } else {
         if let Some(id) = sqlx::query_scalar::<_, String>("SELECT id FROM users WHERE sub = ?")
             .bind(&sub).fetch_optional(&st.pool).await? {
             revoke_user_sessions(&st, &id).await?;
         }
-        let mut allowed = vec![cfg.admin_group.as_str(), cfg.staff_group.as_str()];
-        if st.cfg.events_enabled {
-            allowed.extend(cfg.event_group.as_deref());
-        }
         return Ok(fail(
             StatusCode::FORBIDDEN,
             "No access",
-            &format!("Your account requires membership in one of these groups: {}.", allowed.join(", ")),
+            &format!("Your account requires membership in one of these groups: {}, {}.", cfg.admin_group, cfg.staff_group),
         ));
     };
     let username = info["preferred_username"].as_str().or(info["nickname"].as_str()).or(info["email"].as_str()).unwrap_or(&sub).to_string();
@@ -597,6 +590,9 @@ async fn logout(State(st): State<AppState>, headers: HeaderMap) -> AppResult<Res
 
 /// Serves the SPA for `/admin/*` only to logged-in users; everyone else is sent to the login.
 pub async fn guard_admin_page(State(st): State<AppState>, headers: HeaderMap, uri: axum::http::Uri) -> AppResult<Response> {
+    if uri.path() == "/admin/events" || uri.path().starts_with("/admin/events/") {
+        return Ok(error_page(StatusCode::NOT_FOUND, "Page not found", "Events are managed in the calendar app."));
+    }
     let Some(user) = session_user(&st, &headers).await? else {
         let next = uri.path_and_query().map(|p| p.as_str()).unwrap_or("/admin");
         let mut url = reqwest::Url::parse("http://x/auth/login").unwrap();
@@ -604,13 +600,7 @@ pub async fn guard_admin_page(State(st): State<AppState>, headers: HeaderMap, ur
         return Ok(Redirect::to(&format!("/auth/login?{}", url.query().unwrap_or(""))).into_response());
     };
     if !user.is_staff() {
-        let on_events_page = uri.path() == "/admin/events" || uri.path().starts_with("/admin/events/");
-        if !st.cfg.events_enabled || user.role != "attendee" || !on_events_page {
-            if st.cfg.events_enabled && user.role == "attendee" && uri.path().trim_end_matches('/') == "/admin" {
-                return Ok(Redirect::to("/admin/events").into_response());
-            }
-            return Ok(error_page(StatusCode::FORBIDDEN, "No access", "This page requires signing staff access."));
-        }
+        return Ok(error_page(StatusCode::FORBIDDEN, "No access", "This page requires signing staff access."));
     }
     let index = tokio::fs::read(st.cfg.web_dir.join("index.html")).await?;
     Ok(([(header::CONTENT_TYPE, "text/html; charset=utf-8"), (header::CACHE_CONTROL, "no-store")], index).into_response())

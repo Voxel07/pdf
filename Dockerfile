@@ -4,7 +4,6 @@ WORKDIR /web
 COPY web/package.json web/bun.lock ./
 RUN bun install --frozen-lockfile
 COPY web/ ./
-COPY calendar/src/lib/dates.ts calendar/src/lib/events.ts /calendar/src/lib/
 RUN bun run build
 
 # --- backend --------------------------------------------------------------------------

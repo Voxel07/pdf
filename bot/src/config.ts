@@ -14,7 +14,7 @@ export const config = {
   guildId: env('DISCORD_GUILD_ID', ''),
   apiUrl: env('PDFSIGN_URL', 'http://localhost:8080').replace(/\/$/, ''),
   apiKey,
-  eventsUrl: eventsEnabled ? new URL('/admin/events', env('PUBLIC_URL')) : null,
+  eventsUrl: eventsEnabled ? new URL('/', env('CALENDAR_PUBLIC_URL')) : null,
   eventTemplate: env('EVENT_TEMPLATE', 'event-waiver'),
   equipmentTemplate: env('EQUIPMENT_TEMPLATE', 'equipment'),
   adminRoleIds: env('ADMIN_ROLE_IDS', '').split(',').map((s) => s.trim()).filter(Boolean),

@@ -52,11 +52,11 @@ pub async fn reset_application_data(state: &AppState) -> AppResult<()> {
 // ---------------------------------------------------------------------------------------
 // Templates
 
-pub async fn get_template(pool: &SqlitePool, id_or_slug: &str) -> AppResult<Template> {
+pub async fn get_template<'e>(ex: impl SqliteExecutor<'e>, id_or_slug: &str) -> AppResult<Template> {
     let row: Option<TemplateRow> = sqlx::query_as("SELECT * FROM templates WHERE id = ? OR slug = ?")
         .bind(id_or_slug)
         .bind(id_or_slug)
-        .fetch_optional(pool)
+        .fetch_optional(ex)
         .await?;
     row.map(Template::from).ok_or_else(|| AppError::not_found(format!("template '{id_or_slug}' not found")))
 }
@@ -135,6 +135,7 @@ pub struct TemplateUpdate {
     pub name: Option<String>,
     pub slug: Option<String>,
     pub description: Option<String>,
+    pub category: Option<TemplateCategory>,
     /// `Some(None)` clears validity (forever valid).
     #[serde(default, with = "double_option")]
     pub validity_days: Option<Option<i64>>,
@@ -184,11 +185,12 @@ pub async fn update_template(state: &AppState, id: &str, up: TemplateUpdate) -> 
     // fields pointing at a removed section
     validate_template(&t)?;
     sqlx::query(
-        "UPDATE templates SET name=?, slug=?, description=?, validity_days=?, fields=?, sections=?, archived=?, updated_at=? WHERE id=?",
+        "UPDATE templates SET name=?, slug=?, description=?, category=COALESCE(?, category), validity_days=?, fields=?, sections=?, archived=?, updated_at=? WHERE id=?",
     )
     .bind(&t.name)
     .bind(&t.slug)
     .bind(&t.description)
+    .bind(up.category.map(TemplateCategory::as_str))
     .bind(t.validity_days)
     .bind(serde_json::to_string(&t.fields).unwrap())
     .bind(serde_json::to_string(&t.sections).unwrap())
@@ -276,16 +278,17 @@ fn validate_template(t: &Template) -> AppResult<()> {
 }
 
 /// Creates a new template from an existing one: same PDF, fields, sections, description and
-/// validity, but no documents, general links or import origin.
+/// validity and category. Documents, general links and import origin are omitted.
 pub async fn duplicate_template(state: &AppState, id: &str, name: Option<&str>) -> AppResult<Template> {
     let src = get_template(&state.pool, id).await?;
     let name = name.map(str::trim).filter(|n| !n.is_empty()).map(String::from).unwrap_or_else(|| format!("{} (copy)", src.name));
     let pdf_bytes = template_pdf(state, &src.id).await?;
     let fields: Vec<Field> = src.fields.iter().cloned().map(|f| Field { source_ref: None, ..f }).collect();
     let t = create_template(state, &name, &pdf_bytes, fields, src.sections.clone(), None).await?;
-    sqlx::query("UPDATE templates SET description = ?, validity_days = ? WHERE id = ?")
+    sqlx::query("UPDATE templates SET description = ?, validity_days = ?, category = ? WHERE id = ?")
         .bind(&src.description)
         .bind(src.validity_days)
+        .bind(src.category.as_str())
         .bind(&t.id)
         .execute(&state.pool)
         .await?;
@@ -591,7 +594,7 @@ pub async fn create_submission(
 }
 
 /// Returns the submission a person should use for a template: an open (pending) one, or a
-/// still-valid completed one (so it can be continued), otherwise a newly created one.
+/// still-valid completed one, otherwise a newly created one.
 /// The lookup and the insert share one write transaction, so concurrent bot / QR requests
 /// for the same person and template converge on one submission. `force_new` always creates.
 pub async fn find_or_create_submission(
@@ -650,6 +653,11 @@ pub fn done_sections(t: &Template, values: &[FieldValue], rounds: &[Round]) -> B
         }
     }
     done
+}
+
+pub fn can_add_handout_entries(t: &Template, sub: &Submission, done: &BTreeSet<u32>) -> bool {
+    t.category == TemplateCategory::Handout && validity(t, sub).valid
+        && t.fields.iter().any(|f| f.autofill.is_none() && !done.contains(&f.section))
 }
 
 /// Signature images from signers: PNG data URLs only (what the signature pad produces).
@@ -736,6 +744,9 @@ fn check_round(t: &Template, sub: &Submission, done: &BTreeSet<u32>, touched: &B
     if validity(t, sub).expired {
         return Err(AppError::bad_request("this document has expired; please request a new link"));
     }
+    if sub.status == "completed" && t.category != TemplateCategory::Handout {
+        return Err(AppError::conflict("document_completed", "this document is complete and cannot accept additions"));
+    }
     if let Some(sec) = touched.iter().find(|s| done.contains(s)) {
         let name = t.sections.iter().find(|s| s.id == *sec).map(|s| s.name.as_str()).unwrap_or("this section");
         return Err(AppError::conflict("already_signed", format!("'{name}' was already signed and cannot be changed")));
@@ -755,7 +766,8 @@ fn check_round(t: &Template, sub: &Submission, done: &BTreeSet<u32>, touched: &B
 /// Input is validated against a snapshot first (so images are decoded outside the write
 /// lock), then submission status, session, and section completion are read again inside one
 /// `BEGIN IMMEDIATE` transaction that also writes the round, its values and the status.
-/// Of two competing rounds for the same section exactly one commits.
+/// Of two competing rounds for the same section exactly one commits. The result indicates
+/// whether the round completed the document for the first time.
 pub async fn submit_round(
     state: &AppState,
     sub: &Submission,
@@ -763,7 +775,7 @@ pub async fn submit_round(
     person: &Person,
     input: &HashMap<String, String>,
     ctx: SubmitContext<'_>,
-) -> AppResult<Submission> {
+) -> AppResult<(Submission, bool)> {
     let pool = &state.pool;
     let values = load_values(pool, &sub.id).await?;
     let rounds = load_rounds(pool, &sub.id).await?;
@@ -846,7 +858,11 @@ pub async fn submit_round(
     }
     let values = load_values(&mut *tx, &cur.id).await?;
     let rounds = load_rounds(&mut *tx, &cur.id).await?;
-    check_round(t, &cur, &done_sections(t, &values, &rounds), &touched)?;
+    let current_template = get_template(&mut *tx, &cur.template_id).await?;
+    if current_template.fields != t.fields || current_template.sections != t.sections {
+        return Err(AppError::conflict("template_changed", "this template changed; reload the document before submitting"));
+    }
+    check_round(&current_template, &cur, &done_sections(&current_template, &values, &rounds), &touched)?;
 
     let round_id = sqlx::query(
         "INSERT INTO rounds (submission_id, sections, signer_name, ip, user_agent, created_at) VALUES (?, ?, ?, ?, ?, ?)",
@@ -871,7 +887,8 @@ pub async fn submit_round(
             .execute(&mut *tx)
             .await?;
     }
-    if cur.status == "pending" {
+    let first_signing = cur.status == "pending";
+    if first_signing {
         sqlx::query("UPDATE submissions SET status='completed', completed_at=?, updated_at=? WHERE id=? AND status='pending'")
             .bind(&ts)
             .bind(&ts)
@@ -883,7 +900,7 @@ pub async fn submit_round(
     }
     let out = get_submission(&mut *tx, &cur.id).await?;
     tx.commit().await?;
-    Ok(out)
+    Ok((out, first_signing))
 }
 
 /// Revokes a submission and ends its signer sessions in one write transaction, so no round

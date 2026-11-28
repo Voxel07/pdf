@@ -65,6 +65,7 @@
       </div>
     </div>
     <div class="row">
+      {#if s.can_add_handout_entries}<a class="btn" href={s.url}>Add hand-out entry</a>{/if}
       <button class="primary" onclick={() => (previewing = true)}>👁 Preview PDF</button>
       <button onclick={() => adminDownload(`/submissions/${id}/pdf`, 'document.pdf')}>⬇ Download PDF</button>
       <a class="btn" href="/admin/persons?q={encodeURIComponent(s.person_name)}">Person</a>

@@ -21,7 +21,7 @@ export interface CalendarSettings {
   feed_url: string;
 }
 
-/** A calendar the signed-in user can open: the shared calendar or one of their own. */
+/** A shared calendar or a personal calendar the signed-in user owns. */
 export interface CalendarInfo {
   id: string;
   name: string;

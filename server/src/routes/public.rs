@@ -205,6 +205,7 @@ async fn build_form(st: &AppState, sub: &Submission) -> AppResult<Value> {
         },
         "person_name": person.name,
         "status": if v.expired { "expired" } else { sub.status.as_str() },
+        "can_edit": sub.status == "pending" || can_add_handout_entries(&t, sub, &done),
         "completed_at": sub.completed_at,
         "valid_until": v.valid_until,
         "values": vals,
@@ -271,7 +272,7 @@ async fn submit(
     let person = get_person(&st.pool, &sub.person_id).await?;
     let ip = client_ip(&st, &headers, addr);
     let ua = headers.get(header::USER_AGENT).and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
-    let sub = submit_round(
+    let (sub, first_signing) = submit_round(
         &st,
         &sub,
         &t,
@@ -280,7 +281,7 @@ async fn submit(
         SubmitContext { signer_name: &person.name, ip: &ip, user_agent: &ua, session_hash: Some(&session_hash) },
     )
     .await?;
-    let msg = if sub.completed_at.as_deref() == Some(sub.updated_at.as_str()) {
+    let msg = if first_signing {
         format!("{} signed '{}'", person.name, t.name)
     } else {
         format!("{} continued '{}'", person.name, t.name)
@@ -365,10 +366,18 @@ async fn link_identify(
     .fetch_all(&st.pool)
     .await?;
     if let Some(s) = subs.iter().find(|s| validity(&t, s).valid) {
-        let v = validity(&t, s);
-        return Ok(Json(json!({
-            "result": "valid", "person_name": person.name, "valid_until": v.valid_until, "completed_at": s.completed_at,
-        })));
+        let mut can_add_entries = false;
+        if t.category == TemplateCategory::Handout {
+            let values = load_values(&st.pool, &s.id).await?;
+            let rounds = load_rounds(&st.pool, &s.id).await?;
+            can_add_entries = can_add_handout_entries(&t, s, &done_sections(&t, &values, &rounds));
+        }
+        if !can_add_entries {
+            let v = validity(&t, s);
+            return Ok(Json(json!({
+                "result": "valid", "person_name": person.name, "valid_until": v.valid_until, "completed_at": s.completed_at,
+            })));
+        }
     }
     // reuses the open document or creates one, atomically with concurrent bot / QR requests
     let (sub, _) = find_or_create_submission(&st.pool, &t, &person, false, Some(&format!("link:{}", link.id))).await?;

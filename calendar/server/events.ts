@@ -55,12 +55,13 @@ export function parseEvent(raw: unknown, defaults?: Partial<EventInput>): Requir
   };
 }
 
-/** The calendar shared with pdfsign, the admin token API and `CALENDAR_FEED_TOKEN`. */
+/** The default shared calendar used by pdfsign, the admin token API and `CALENDAR_FEED_TOKEN`. */
 export const SHARED = 'shared';
 const MAX_CALENDARS = 20;
 
 type StoredEvent = Omit<CalendarEvent, 'all_day'> & { all_day: number; calendar_id: string; deleted_at: string | null };
-export interface OwnCalendar { id: string; name: string; created_at: string }
+interface OwnCalendar { id: string; name: string; created_at: string }
+export interface StoredCalendar extends OwnCalendar { owner: string; is_shared: 0 | 1 }
 export interface UiSession { sub: string; name: string; shared_editor: boolean; expires_at: number }
 
 export function parseCalendarName(value: unknown) {
@@ -194,7 +195,8 @@ export function openCalendar(filename: string, webhookEnabled: boolean) {
         id TEXT PRIMARY KEY NOT NULL,
         owner TEXT NOT NULL,
         name TEXT NOT NULL,
-        created_at TEXT NOT NULL
+        created_at TEXT NOT NULL,
+        is_shared INTEGER NOT NULL DEFAULT 0 CHECK (is_shared IN (0, 1))
       );
       CREATE INDEX IF NOT EXISTS calendars_owner ON calendars(owner, created_at);
       CREATE TABLE IF NOT EXISTS calendar_users (
@@ -217,8 +219,13 @@ export function openCalendar(filename: string, webhookEnabled: boolean) {
         created_at INTEGER NOT NULL
       );
     `);
+    const calendarColumns = db.query<{ name: string }, []>("SELECT name FROM pragma_table_info('calendars')").all();
+    if (!calendarColumns.some((column) => column.name === 'is_shared')) {
+      db.exec('ALTER TABLE calendars ADD COLUMN is_shared INTEGER NOT NULL DEFAULT 0 CHECK (is_shared IN (0, 1))');
+    }
   }).immediate();
 
+  const findStoredCalendar = db.query<StoredCalendar, [string]>('SELECT * FROM calendars WHERE id = ?');
   const find = db.query<StoredEvent, [string, string]>('SELECT * FROM events WHERE id = ? AND calendar_id = ? AND deleted_at IS NULL');
   const findCalendar = db.query<{ calendar_id: string }, [string]>('SELECT calendar_id FROM events WHERE id = ? AND deleted_at IS NULL');
   const list = db.query<StoredEvent, [string]>('SELECT * FROM events WHERE calendar_id = ? AND deleted_at IS NULL ORDER BY starts_at, id');
@@ -284,6 +291,7 @@ export function openCalendar(filename: string, webhookEnabled: boolean) {
   const create = db.transaction((
     input: ReturnType<typeof parseEvent>, key: string | null, calendar = SHARED, actor?: string, fingerprint?: string,
   ) => {
+    if (calendar !== SHARED && !findStoredCalendar.get(calendar)) throw new HttpError(404, 'Calendar not found.');
     if (key && actor) {
       const previous = findPdfsignRequest.get(actor, key);
       if (previous) {
@@ -293,7 +301,7 @@ export function openCalendar(filename: string, webhookEnabled: boolean) {
         return { event: get(previous.event_id), replay: true };
       }
     } else if (key) {
-      // Keys sent for a personal calendar never match those of another calendar.
+      // Keys for additional calendars are scoped to their calendar ID.
       if (calendar !== SHARED) key = `${calendar}:${key}`;
       const previous = findRequest.get(key);
       if (previous) {
@@ -342,22 +350,26 @@ export function openCalendar(filename: string, webhookEnabled: boolean) {
   });
 
   const ownCalendars = db.query<OwnCalendar, [string]>(
-    'SELECT id, name, created_at FROM calendars WHERE owner = ? ORDER BY created_at, id',
+    'SELECT id, name, created_at FROM calendars WHERE owner = ? AND is_shared = 0 ORDER BY created_at, id',
   );
-  const ownCalendar = db.query<OwnCalendar, [string, string]>('SELECT id, name, created_at FROM calendars WHERE id = ? AND owner = ?');
-  const insertCalendar = db.query('INSERT INTO calendars (id, owner, name, created_at) VALUES (?, ?, ?, ?)');
+  const visibleCalendars = db.query<StoredCalendar, [string]>(
+    'SELECT * FROM calendars WHERE owner = ? OR is_shared = 1 ORDER BY is_shared DESC, created_at, id',
+  );
+  const insertCalendar = db.query('INSERT INTO calendars (id, owner, name, created_at, is_shared) VALUES (?, ?, ?, ?, ?)');
 
-  const createCalendar = db.transaction((owner: string, name: string) => {
-    if (ownCalendars.all(owner).length >= MAX_CALENDARS) {
+  const createCalendar = db.transaction((owner: string, name: string, shared = false) => {
+    if (!shared && ownCalendars.all(owner).length >= MAX_CALENDARS) {
       throw new HttpError(409, `You can have up to ${MAX_CALENDARS} calendars.`);
     }
-    const calendar = { id: crypto.randomUUID(), name, created_at: new Date().toISOString() };
-    insertCalendar.run(calendar.id, owner, calendar.name, calendar.created_at);
+    const calendar: StoredCalendar = {
+      id: crypto.randomUUID(), name, owner, created_at: new Date().toISOString(), is_shared: shared ? 1 : 0,
+    };
+    insertCalendar.run(calendar.id, calendar.owner, calendar.name, calendar.created_at, calendar.is_shared);
     return calendar;
   });
 
-  const deleteCalendar = db.transaction((id: string, owner: string) => {
-    if (!ownCalendar.get(id, owner)) throw new HttpError(404, 'Calendar not found.');
+  const deleteCalendar = db.transaction((id: string) => {
+    if (!findStoredCalendar.get(id)) throw new HttpError(404, 'Calendar not found.');
     db.query('DELETE FROM events WHERE calendar_id = ?').run(id);
     db.query('DELETE FROM create_requests WHERE substr(key, 1, ?) = ?').run(id.length + 1, id + ':');
     db.query('DELETE FROM calendars WHERE id = ?').run(id);
@@ -395,16 +407,13 @@ export function openCalendar(filename: string, webhookEnabled: boolean) {
     edit: edit.immediate,
     erase: erase.immediate,
     ownCalendars: (owner: string) => ownCalendars.all(owner),
-    ownCalendar: (id: string, owner: string) => ownCalendar.get(id, owner) ?? undefined,
-    /** Whether a personal calendar exists, for public feeds. */
-    calendarExists: (id: string) => Boolean(db.query('SELECT 1 FROM calendars WHERE id = ?').get(id)),
-    calendarName: (id: string) => db.query<{ name: string }, [string]>('SELECT name FROM calendars WHERE id = ?').get(id)?.name,
+    visibleCalendars: (owner: string) => visibleCalendars.all(owner),
+    findStoredCalendar: (id: string) => findStoredCalendar.get(id),
     createCalendar: createCalendar.immediate,
-    renameCalendar(id: string, owner: string, name: string) {
-      if (!db.query('UPDATE calendars SET name = ? WHERE id = ? AND owner = ?').run(name, id, owner).changes) {
-        throw new HttpError(404, 'Calendar not found.');
-      }
-      return ownCalendar.get(id, owner)!;
+    renameCalendar(id: string, name: string) {
+      const renamed = db.query<StoredCalendar, [string, string]>('UPDATE calendars SET name = ? WHERE id = ? RETURNING *').get(name, id);
+      if (!renamed) throw new HttpError(404, 'Calendar not found.');
+      return renamed;
     },
     deleteCalendar: deleteCalendar.immediate,
     recordLogin: recordLogin.immediate,
@@ -448,13 +457,15 @@ export function openCalendar(filename: string, webhookEnabled: boolean) {
     saveCredential: (id: string, name: string, scope: Scope, hash: string, createdAt: string, createdBy: string) =>
       db.query('INSERT INTO event_credentials VALUES (?, ?, ?, ?, ?, ?)').run(id, name, scope, hash, createdAt, createdBy),
     revokeCredential: (id: string) => db.query('DELETE FROM event_credentials WHERE id = ?').run(id).changes,
-    renderFeed(name: string, pdfsignUrl?: string, calendarId = SHARED) {
-      const calendar = ical({ name, prodId: pdfsignUrl ? '-//pdfsign//Events//EN' : '-//DIY Calendar//Calendar//EN' });
+    renderFeed(name: string, { calendar: calendarId = SHARED, pdfsign = false, publicUrl }: {
+      calendar?: string; pdfsign?: boolean; publicUrl?: string;
+    } = {}) {
+      const calendar = ical({ name, prodId: pdfsign ? '-//pdfsign//Events//EN' : '-//DIY Calendar//Calendar//EN' });
       const retainedSince = new Date(Date.now() - 90 * 86_400_000).toISOString();
       for (const row of feed.all(calendarId, retainedSince)) {
-        if (pdfsignUrl && Date.parse(row.ends_at) < Date.parse(retainedSince) && !row.deleted_at) continue;
+        if (pdfsign && Date.parse(row.ends_at) < Date.parse(retainedSince) && !row.deleted_at) continue;
         calendar.createEvent({
-          id: `${row.id}@${pdfsignUrl ? 'pdfsign' : 'diy-calendar'}`,
+          id: `${row.id}@${pdfsign ? 'pdfsign' : 'diy-calendar'}`,
           start: new Date(row.starts_at),
           end: new Date(row.ends_at),
           allDay: Boolean(row.all_day),
@@ -465,7 +476,7 @@ export function openCalendar(filename: string, webhookEnabled: boolean) {
           lastModified: new Date(row.updated_at),
           sequence: row.revision,
           status: row.deleted_at || row.status === 'cancelled' ? ICalEventStatus.CANCELLED : ICalEventStatus.CONFIRMED,
-          url: pdfsignUrl ? `${pdfsignUrl}/admin/events/${row.id}` : undefined,
+          url: pdfsign && publicUrl ? `${publicUrl}/?calendar=shared&event=${row.id}` : undefined,
         });
       }
       return calendar.toString();

@@ -13,7 +13,7 @@ pub enum FieldKind {
 
 /// A field placed on the template PDF. Coordinates are relative (0..1) to the displayed
 /// page with the origin in the top-left corner (the same convention DocuSeal uses).
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Field {
     pub id: String,
     pub name: String,
@@ -52,14 +52,30 @@ pub struct Field {
     pub source_ref: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Section {
     pub id: u32,
     pub name: String,
     /// Required sections must be completed for the document to count as signed.
-    /// Optional sections can be filled later ("continue the form").
+    /// Hand-out logs can add optional sections after completion.
     #[serde(default)]
     pub required: bool,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum TemplateCategory {
+    Standard,
+    Handout,
+}
+
+impl TemplateCategory {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Standard => "standard",
+            Self::Handout => "handout",
+        }
+    }
 }
 
 #[derive(Debug, Clone, FromRow)]
@@ -68,6 +84,7 @@ pub struct TemplateRow {
     pub slug: String,
     pub name: String,
     pub description: String,
+    pub category: String,
     pub validity_days: Option<i64>,
     pub page_count: i64,
     pub pdf_sha256: String,
@@ -85,6 +102,7 @@ pub struct Template {
     pub slug: String,
     pub name: String,
     pub description: String,
+    pub category: TemplateCategory,
     pub validity_days: Option<i64>,
     pub page_count: i64,
     pub pdf_sha256: String,
@@ -107,6 +125,7 @@ impl From<TemplateRow> for Template {
             slug: r.slug,
             name: r.name,
             description: r.description,
+            category: if r.category == "handout" { TemplateCategory::Handout } else { TemplateCategory::Standard },
             validity_days: r.validity_days,
             page_count: r.page_count,
             pdf_sha256: r.pdf_sha256,

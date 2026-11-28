@@ -54,9 +54,6 @@ struct Cli {
     /// authentik group granting the staff role (templates, documents, people).
     #[arg(long, env = "OIDC_STAFF_GROUP", default_value = "pdfsign-staff", global = true)]
     oidc_staff_group: String,
-    /// Optional authentik group granting event viewing and RSVP access.
-    #[arg(long, env = "OIDC_EVENT_GROUP", global = true)]
-    oidc_event_group: Option<String>,
     /// Default folder for backups (mount a host folder here).
     #[arg(long, env = "BACKUP_DIR", global = true)]
     backup_dir: Option<PathBuf>,
@@ -176,7 +173,6 @@ async fn main() -> Result<()> {
                     scopes: cli.oidc_scopes,
                     admin_group: cli.oidc_admin_group,
                     staff_group: cli.oidc_staff_group,
-                    event_group: cli.oidc_event_group.filter(|group| !group.is_empty()),
                     discovery: Default::default(),
                     jwks: Default::default(),
                 })

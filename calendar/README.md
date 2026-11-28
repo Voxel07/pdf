@@ -1,6 +1,6 @@
 # DIY Calendar
 
-A standalone Bun, Vite, and Svelte calendar with authentik sign-in, a shared calendar plus personal calendars for each user, an event editor, a JSON API, iCalendar feeds, and outgoing webhooks. It uses the same look and light/dark themes as pdfsign.
+A standalone Bun, Vite, and Svelte calendar with authentik sign-in, shared and personal calendars, an event editor, a JSON API, iCalendar feeds, and outgoing webhooks. It uses the same look and light/dark themes as pdfsign.
 
 ## Run with Docker
 
@@ -22,14 +22,16 @@ Set up authentik sign-in as described below, then open the calendar and choose *
 | Variable | Default | Effect |
 | --- | --- | --- |
 | `CALENDAR_OIDC_GROUP` | — | Only members of this group can sign in |
-| `CALENDAR_OIDC_ADMIN_GROUP` | — | Only members of this group can change the shared calendar in the web app. Leave it empty to let everyone who signs in edit it |
+| `CALENDAR_OIDC_ADMIN_GROUP` | — | Members can create and manage shared calendars and edit their events. Leave it empty to grant these permissions to everyone who signs in |
 | `CALENDAR_OIDC_SCOPES` | `openid profile email` | Scopes requested at sign-in |
 
 Group membership is read at each sign-in. A session lasts 12 hours. **Sign out** also ends the authentik session. For local development, set `CALENDAR_PUBLIC_URL=http://localhost:5174` and register `http://localhost:5174/auth/callback` in authentik.
 
 ## Calendars
 
-Everyone who signs in sees the shared calendar, named by `CALENDAR_NAME`. pdfsign, the admin token API, and the `CALENDAR_FEED_TOKEN` feed use only this calendar. Each user also gets a **Personal** calendar on their first sign-in and can add, rename, and delete more under **Calendars**, up to 20. Personal calendars are visible only to their owner, never reach pdfsign or webhooks, and are not readable with the admin token. Pick the calendar to show from the switcher in the header. The browser remembers the last one.
+Everyone who signs in can view shared calendars. To create one, open **Calendars**, enter a name, select **Shared with everyone who can sign in**, and choose **Create**. Users with shared editing access can edit events on any shared calendar and rename or delete additional shared calendars.
+
+The default shared calendar is named by `CALENDAR_NAME`. It serves pdfsign, the admin token API, the `CALENDAR_FEED_TOKEN` feed, and outgoing event webhooks. Each user gets a **Personal** calendar on their first sign-in and can add, rename, and delete their personal calendars under **Calendars**, up to 20. Pick a calendar from the switcher in the header. The browser remembers the last one.
 
 In the month view, click a day to create an event on it, or press and drag across several days to create a multi-day all-day event. On a touch screen, tap a day to show its agenda and tap it again to create an event there. Calendars you can only view show events read-only.
 
@@ -45,11 +47,11 @@ For a connected deployment, [pdfsign backups](../README.md#backups) include a co
 
 ## Subscribe
 
-Use **Subscribe** in the app to copy the read-only iCalendar URL of the open calendar. Each calendar has its own link. In Google Calendar on a computer, add it with **Other calendars → From URL**. In Apple Calendar on iPhone, use **Calendars → Add Calendar → Add Subscription Calendar**. Event changes appear after the recipient app refreshes its feed. The link includes a token that grants access to all published event details. Personal calendar links are derived from `CALENDAR_FEED_TOKEN`. Rotating it invalidates every link, shared and personal, and requires subscribers to add the new ones. Deleting a calendar disables its link.
+Use **Subscribe** in the app to copy the read-only iCalendar URL of the open calendar. Each calendar has its own link. In Google Calendar on a computer, add it with **Other calendars → From URL**. In Apple Calendar on iPhone, use **Calendars → Add Calendar → Add Subscription Calendar**. Event changes appear after the recipient app refreshes its feed. The link includes a token that grants access to all published event details. Links for additional calendars are derived from `CALENDAR_FEED_TOKEN`. Rotating it invalidates every link and requires subscribers to add the new ones. Deleting a calendar disables its link.
 
 ## Event API
 
-Send `Authorization: Bearer <CALENDAR_ADMIN_TOKEN>` with every request. The admin token reads and writes only the shared calendar. Use `Content-Type: application/json` for requests with a body.
+Send `Authorization: Bearer <CALENDAR_ADMIN_TOKEN>` with every request. The admin token reads and writes the default shared calendar. Use `Content-Type: application/json` for requests with a body.
 
 | Method | Path | Response |
 | --- | --- | --- |
@@ -75,7 +77,7 @@ Use the response's `ETag` as `If-Match` on edits and deletes to detect a stale r
 
 ## Outgoing webhooks
 
-Set `CALENDAR_WEBHOOK_URL` to the API endpoint that should receive changes. Changes to the shared calendar, from the calendar or pdfsign, send a JSON POST after the change is committed. The payload contains `id` (the delivery ID), `type` (`event.created`, `event.updated`, or `event.deleted`), `occurred_at`, and `event` (the event snapshot, including its revision). A pdfsign cancellation produces `event.updated` with `status: "cancelled"`. Saving identical values through the standalone calendar leaves the revision unchanged and produces no webhook.
+Set `CALENDAR_WEBHOOK_URL` to the API endpoint that should receive changes. Changes to the default shared calendar, from the calendar or pdfsign, send a JSON POST after the change is committed. The payload contains `id` (the delivery ID), `type` (`event.created`, `event.updated`, or `event.deleted`), `occurred_at`, and `event` (the event snapshot, including its revision). A pdfsign cancellation produces `event.updated` with `status: "cancelled"`. Saving identical values through the standalone calendar leaves the revision unchanged and produces no webhook.
 
 The receiver should return a 2xx response and use `X-Calendar-Delivery` to deduplicate retries. The same ID is present in the body. The queue survives restarts and tries up to eight times. Later deliveries may arrive while an earlier one is waiting for retry, so consumers maintaining a mirror should use the event revision to disregard older changes.
 

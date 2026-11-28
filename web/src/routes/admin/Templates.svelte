@@ -72,7 +72,7 @@
 
 <form class="card" onsubmit={copyTemplate}>
   <h2>New template based on an existing one</h2>
-  <p class="small muted">Copies the PDF, all fields, sections, description and validity — for example to start next year's form. Documents and general links are not copied.</p>
+  <p class="small muted">Copies the PDF, fields, sections, description, validity, and category.</p>
   <div class="row">
     <select bind:value={baseId} style="width:auto;max-width:320px" required aria-label="Template to copy">
       <option value="">— template to copy —</option>
@@ -93,7 +93,7 @@
       <tbody>
         {#each list as t (t.id)}
           <tr class="clickable" onclick={() => navigate(`/admin/templates/${t.id}`)}>
-            <td><b>{t.name}</b> {#if t.archived}<span class="badge">archived</span>{/if} {#if t.source}<span class="badge accent">imported</span>{/if}</td>
+            <td><b>{t.name}</b> {#if t.category === 'handout'}<span class="badge accent">Hand-out log</span>{/if} {#if t.archived}<span class="badge">archived</span>{/if} {#if t.source}<span class="badge accent">imported</span>{/if}</td>
             <td><code>{t.slug}</code></td>
             <td>{t.fields.length}</td>
             <td>{t.sections.length}</td>

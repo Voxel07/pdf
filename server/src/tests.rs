@@ -66,6 +66,18 @@ async fn databases_from_earlier_versions_are_refused_with_a_clear_error() {
     assert!(format!("{err:#}").contains("pdfsign 0.0.3 or earlier"), "{err:#}");
 }
 
+#[tokio::test]
+async fn existing_templates_default_to_standard_after_upgrade() {
+    let e = env().await;
+    let t = template(&e.st, 1).await;
+    sqlx::query("ALTER TABLE templates DROP COLUMN category").execute(&e.st.pool).await.unwrap();
+    let reopened = AppState::new(clone_config(&e.st.cfg)).await.unwrap();
+    let migrated = get_template(&reopened.pool, &t.id).await.unwrap();
+    assert_eq!(migrated.category, TemplateCategory::Standard);
+    assert_eq!(migrated.fields, t.fields);
+    assert_eq!(migrated.sections, t.sections);
+}
+
 fn clone_config(c: &Config) -> Config {
     Config {
         data_dir: c.data_dir.clone(),
@@ -108,15 +120,25 @@ async fn public_signing_survives_disabled_and_unavailable_events() {
         let st = &e.st;
         let (base, server) = http_app(st.clone()).await;
         let client = reqwest::Client::new();
+        let staff = login_session(st, "staff").await;
+        let attendee = login_session(st, "attendee").await;
+        crate::activity::error(&st.pool, "server", None, "GET /api/events/calendar/old-token.ics failed: calendar unreachable").await;
+        crate::activity::move_connection_errors(&st.pool).await.unwrap();
         let health = client.get(format!("{base}/api/events/health")).send().await.unwrap();
         assert_eq!(health.status().as_u16(), if enabled { 503 } else { 404 });
-        if enabled {
-            let staff = login_session(st, "staff").await;
-            let res = client.get(format!("{base}/api/admin/events")).header("cookie", staff).send().await.unwrap();
-            assert_eq!(res.status(), 503);
-        } else {
-            assert_eq!(client.get(format!("{base}/api/admin/events")).send().await.unwrap().status(), 404);
-        }
+        assert_eq!(client.get(format!("{base}/api/admin/events")).header("cookie", &staff).send().await.unwrap().status(), 404);
+        assert_eq!(client.get(format!("{base}/api/admin/status")).header("cookie", attendee).send().await.unwrap().status(), 401);
+        let status: serde_json::Value = client.get(format!("{base}/api/admin/status")).header("cookie", &staff)
+            .send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
+        assert_eq!(status["calendar"]["status"], if enabled { "unavailable" } else { "disabled" });
+        let entries = status["entries"].as_array().unwrap();
+        assert_eq!(entries.len(), if enabled { 2 } else { 1 });
+        assert!(entries.last().unwrap()["message"].as_str().unwrap().contains("/api/events/calendar/. failed:"));
+        let activity: serde_json::Value = client.get(format!("{base}/api/admin/activity")).header("cookie", staff)
+            .send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
+        assert_eq!(activity["entries"], serde_json::json!([]));
+        assert_eq!(activity["categories"], serde_json::json!([]));
+        assert_eq!(activity["errors_24h"], 0);
         let t = template(st, 0).await;
         let person = create_person(&st.pool, "Signer", None, None).await.unwrap();
         let (sub, _) = find_or_create_submission(&st.pool, &t, &person, true, None).await.unwrap();
@@ -182,7 +204,7 @@ async fn event_access_and_calendar_share_the_calendar_database() {
     let calendar_origin = std::env::var("PDFSIGN_TEST_CALENDAR_URL").unwrap();
     let calendar_token = std::env::var("PDFSIGN_TEST_CALENDAR_TOKEN").unwrap();
     let calendar_admin_token = std::env::var("PDFSIGN_TEST_CALENDAR_ADMIN_TOKEN").unwrap();
-    let e = env_with_calendar(true, Some(calendar_origin.parse().unwrap()), Some(calendar_token)).await;
+    let e = env_with_calendar(true, Some(calendar_origin.parse().unwrap()), Some(calendar_token.clone())).await;
     let staff = login_session(&e.st, "staff").await;
     let admin = login_session(&e.st, "admin").await;
     let attendee = login_session(&e.st, "attendee").await;
@@ -193,13 +215,11 @@ async fn event_access_and_calendar_share_the_calendar_database() {
     let api_events = format!("{base}/api/events/v1/events");
     let credentials = format!("{staff_events}/credentials");
     assert_eq!(client.get(format!("{base}/api/events/health")).send().await.unwrap().status(), 204);
-    let res = client.get(format!("{base}/admin/events/new")).send().await.unwrap();
-    assert_eq!(res.status(), 303);
-    assert_eq!(res.headers()["location"], "/auth/login?next=%2Fadmin%2Fevents%2Fnew");
-    assert_eq!(client.get(&staff_events).send().await.unwrap().status(), 401);
+    assert_eq!(client.get(format!("{base}/admin/events/new")).send().await.unwrap().status(), 404);
+    assert_eq!(client.get(&staff_events).send().await.unwrap().status(), 404);
     assert_eq!(client.get(&api_events).bearer_auth(&signing_key).send().await.unwrap().status(), 401);
     assert_eq!(client.get(&api_events).header("cookie", &staff).send().await.unwrap().status(), 401);
-    assert_eq!(client.get(format!("{base}/api/admin/templates")).header("cookie", &attendee).send().await.unwrap().status(), 403);
+    assert_eq!(client.get(format!("{base}/api/admin/templates")).header("cookie", &attendee).send().await.unwrap().status(), 401);
     assert_eq!(client.get(&credentials).header("cookie", &staff).send().await.unwrap().status(), 403);
 
     let issue = |name: &str, scope: &str| {
@@ -220,7 +240,7 @@ async fn event_access_and_calendar_share_the_calendar_database() {
         "starts_at": "2090-04-22T18:00:00+02:00",
         "ends_at": "2090-04-22T19:00:00+02:00"
     });
-    assert_eq!(client.post(&staff_events).header("cookie", &attendee).json(&event).send().await.unwrap().status(), 403);
+    assert_eq!(client.post(&staff_events).header("cookie", &attendee).json(&event).send().await.unwrap().status(), 404);
     assert_eq!(client.post(&api_events).bearer_auth(read).json(&event).send().await.unwrap().status(), 403);
     let create = |input: &Value| client.post(&api_events).bearer_auth(write).header("idempotency-key", "club-meetup").json(input).send();
     let created = create(&event).await.unwrap();
@@ -243,7 +263,7 @@ async fn event_access_and_calendar_share_the_calendar_database() {
         "title": "Calendar UI event", "all_day": true, "starts_at": "2090-05-01", "ends_at": "2090-05-02"
     })).send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
     let all_day_id = all_day["id"].as_str().unwrap();
-    let detail: Value = client.get(format!("{staff_events}/{all_day_id}")).header("cookie", &staff)
+    let detail: Value = client.get(format!("{api_events}/{all_day_id}")).bearer_auth(read)
         .send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
     assert_eq!(detail["all_day"], true);
     assert_eq!(detail["starts_at"], "2090-05-01");
@@ -251,8 +271,9 @@ async fn event_access_and_calendar_share_the_calendar_database() {
         .header("if-match", "\"0\"").json(&json!({"location": "New HQ"}))
         .send().await.unwrap();
     assert_eq!(updated.status(), 200);
-    let rsvp_url = format!("{staff_events}/{id}/rsvp");
-    let respond = |response: &str| client.put(&rsvp_url).header("cookie", &attendee).json(&json!({"response": response})).send();
+    let rsvp_url = format!("{calendar_origin}/internal/pdfsign/session/events/{id}/rsvp");
+    let respond = |response: &str| client.put(&rsvp_url).bearer_auth(&calendar_token)
+        .header("X-Pdfsign-User", sha256_hex("attendee")).json(&json!({"response": response})).send();
     assert_eq!(respond("maybe").await.unwrap().status(), 200);
     let going: Value = respond("going").await.unwrap().error_for_status().unwrap().json().await.unwrap();
     assert_eq!(going["my_rsvp"], "going");
@@ -260,7 +281,7 @@ async fn event_access_and_calendar_share_the_calendar_database() {
     assert_eq!(view["going"], 1);
     assert_eq!(view["maybe"], 0);
     assert!(view.get("my_rsvp").is_none());
-    assert_eq!(client.get(&staff_events).bearer_auth(read).send().await.unwrap().status(), 401);
+    assert_eq!(client.get(&staff_events).bearer_auth(read).send().await.unwrap().status(), 404);
 
     let mut cancelled = event.clone();
     cancelled["revision"] = json!(1);
@@ -290,7 +311,7 @@ async fn event_access_and_calendar_share_the_calendar_database() {
     assert_eq!(client.get(calendar_url).send().await.unwrap().status(), 404);
     assert_eq!(client.delete(format!("{standalone}/{all_day_id}")).bearer_auth(&calendar_admin_token)
         .send().await.unwrap().status(), 204);
-    assert_eq!(client.get(format!("{staff_events}/{all_day_id}")).header("cookie", &staff)
+    assert_eq!(client.get(format!("{api_events}/{all_day_id}")).bearer_auth(read)
         .send().await.unwrap().status(), 404);
     assert_eq!(sqlx::query_scalar::<_, i64>("SELECT count(*) FROM sqlite_schema WHERE name IN ('events', 'event_rsvps', 'event_credentials')")
         .fetch_one(&e.st.pool).await.unwrap(), 0);
@@ -403,6 +424,11 @@ async fn template(st: &AppState, rows: u32) -> Template {
     create_template(st, "Equipment", &crate::pdf::tests::blank_pdf(), fields, sections, None).await.unwrap()
 }
 
+async fn set_template_category(st: &AppState, t: &Template, category: TemplateCategory) -> Template {
+    let change = serde_json::from_value(serde_json::json!({ "category": category })).unwrap();
+    update_template(st, &t.id, change).await.unwrap()
+}
+
 #[tokio::test]
 async fn people_pages_and_group_requirements_use_person_identity() {
     use reqwest::Method;
@@ -488,6 +514,7 @@ async fn session(st: &AppState, sub: &Submission) -> String {
 async fn sign(st: &AppState, sub: &Submission, t: &Template, p: &Person, hash: &str, values: &[(&str, &str)]) -> AppResult<Submission> {
     let input: HashMap<String, String> = values.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
     submit_round(st, sub, t, p, &input, SubmitContext { signer_name: &p.name, ip: "", user_agent: "test", session_hash: Some(hash) }).await
+        .map(|(submission, _)| submission)
 }
 
 #[tokio::test]
@@ -495,6 +522,7 @@ async fn competing_rounds_commit_once_and_independent_rows_both_commit() {
     let e = env().await;
     let st = &e.st;
     let t = template(st, 3).await;
+    let t = set_template_category(st, &t, TemplateCategory::Handout).await;
     let p = create_person(&st.pool, "Anna Schmidt", None, Some("12345")).await.unwrap();
     let (sub, created) = find_or_create_submission(&st.pool, &t, &p, false, None).await.unwrap();
     assert!(created);
@@ -534,6 +562,7 @@ async fn independent_optional_rows_can_be_signed_concurrently() {
     let e = env().await;
     let st = &e.st;
     let t = template(st, 2).await;
+    let t = set_template_category(st, &t, TemplateCategory::Handout).await;
     let p = create_person(&st.pool, "Ben Meyer", None, None).await.unwrap();
     let (sub, _) = find_or_create_submission(&st.pool, &t, &p, false, None).await.unwrap();
     let h = session(st, &sub).await;
@@ -542,6 +571,30 @@ async fn independent_optional_rows_can_be_signed_concurrently() {
     a.unwrap();
     b.unwrap();
     assert_eq!(load_rounds(&st.pool, &sub.id).await.unwrap().len(), 3);
+}
+
+#[tokio::test]
+async fn completed_documents_follow_the_current_template_category() {
+    let e = env().await;
+    let st = &e.st;
+    let t = template(st, 2).await;
+    let p = create_person(&st.pool, "Alex Wolf", None, None).await.unwrap();
+    let (sub, _) = find_or_create_submission(&st.pool, &t, &p, false, None).await.unwrap();
+    let h = session(st, &sub).await;
+    let sub = sign(st, &sub, &t, &p, &h, &[("name", "Alex Wolf")]).await.unwrap();
+    let item = &[("item1", "Helmet")];
+    assert_eq!(sign(st, &sub, &t, &p, &h, item).await.unwrap_err().code, "document_completed");
+    assert_eq!(load_rounds(&st.pool, &sub.id).await.unwrap().len(), 1);
+
+    let handout = set_template_category(st, &t, TemplateCategory::Handout).await;
+    let continued = sign(st, &sub, &handout, &p, &h, item).await.unwrap();
+    assert_eq!(continued.completed_at, sub.completed_at);
+    assert_eq!(continued.status, "completed");
+    assert_eq!(sign(st, &sub, &handout, &p, &h, &[("name", "Changed")]).await.unwrap_err().code, "already_signed");
+
+    set_template_category(st, &handout, TemplateCategory::Standard).await;
+    assert_eq!(sign(st, &sub, &handout, &p, &h, &[("item2", "Radio")]).await.unwrap_err().code, "document_completed");
+    assert_eq!(load_rounds(&st.pool, &sub.id).await.unwrap().len(), 2);
 }
 
 #[tokio::test]
@@ -739,7 +792,7 @@ async fn duplicated_template_copies_layout_but_not_documents() {
     let e = env().await;
     let st = &e.st;
     let t = template(st, 2).await;
-    let t = update_template(st, &t.id, serde_json::from_value(serde_json::json!({ "validity_days": 365, "description": "yearly" })).unwrap())
+    let t = update_template(st, &t.id, serde_json::from_value(serde_json::json!({ "validity_days": 365, "description": "yearly", "category": "handout" })).unwrap())
         .await
         .unwrap();
     let p = create_person(&st.pool, "Gina Wolf", None, None).await.unwrap();
@@ -752,6 +805,7 @@ async fn duplicated_template_copies_layout_but_not_documents() {
     assert_eq!(copy.fields.len(), t.fields.len());
     assert_eq!(copy.sections.len(), t.sections.len());
     assert_eq!(copy.validity_days, Some(365));
+    assert_eq!(copy.category, TemplateCategory::Handout);
     assert_eq!(copy.description, "yearly");
     assert_eq!(copy.source, None);
     assert_eq!(copy.pdf_sha256, t.pdf_sha256);
@@ -864,7 +918,7 @@ async fn export_jobs_report_progress_and_hand_out_the_zip_once() {
 async fn general_links_need_the_zip_and_never_reveal_the_personal_token() {
     let e = env().await;
     let st = &e.st;
-    let t = template(st, 0).await;
+    let t = template(st, 1).await;
     let alice = create_person(&st.pool, "Alice Example", None, Some("12345")).await.unwrap();
     // a pending personal link, as the bot would DM it
     let (personal, _) = find_or_create_submission(&st.pool, &t, &alice, false, None).await.unwrap();
@@ -903,7 +957,25 @@ async fn general_links_need_the_zip_and_never_reveal_the_personal_token() {
     let form: serde_json::Value = client.post(format!("{page}/submit")).header("x-session", session)
         .json(&serde_json::json!({"values": {"name": "Alice Example"}})).send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
     assert_eq!(form["status"], "completed");
+    assert_eq!(form["can_edit"], false);
     assert_eq!(get_submission(&st.pool, &personal.id).await.unwrap().status, "completed", "the open document was used");
+    let identify_alice = || identify(serde_json::json!({"name": "Alice Example", "zip": "12345"}));
+    let completed: serde_json::Value = identify_alice().await.unwrap().json().await.unwrap();
+    assert_eq!(completed["result"], "valid");
+
+    set_template_category(st, &t, TemplateCategory::Handout).await;
+    let addition: serde_json::Value = identify_alice().await.unwrap().json().await.unwrap();
+    assert_eq!(addition["result"], "sign");
+    assert!(!addition.to_string().contains(&personal.token));
+    let continued_page = format!("{base}/api/public/s/{}", addition["handle"].as_str().unwrap());
+    let continued: serde_json::Value = client.post(format!("{continued_page}/submit"))
+        .header("x-session", addition["session"].as_str().unwrap()).json(&serde_json::json!({"values": {"item1": "Helmet"}}))
+        .send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
+    assert_eq!(continued["values"]["item1"]["value"], "Helmet");
+    assert_eq!(continued["can_edit"], false);
+    assert_eq!(load_rounds(&st.pool, &personal.id).await.unwrap().len(), 2);
+    let full: serde_json::Value = identify_alice().await.unwrap().json().await.unwrap();
+    assert_eq!(full["result"], "valid");
     // once the session ends, so does the handle
     sqlx::query("UPDATE signer_sessions SET expires_at = '2000-01-01'").execute(&st.pool).await.unwrap();
     assert_eq!(client.get(&page).send().await.unwrap().status(), 410);

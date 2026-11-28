@@ -3,7 +3,7 @@
 A self-hosted alternative to DocuSeal, built for Discord communities.
 
 * **Templates:** upload a PDF and drag fields onto it: text, date, number, select (fixed list) and hand-drawn signatures. A new template can start as a copy of an existing one (PDF, fields, sections, settings), e.g. for next year's form.
-* **Sections:** a form is split into sections. Each section is signed and locked on its own. Required sections must be done on the first signing. Optional sections can be filled later from the same link, for example one row per equipment hand-out.
+* **Sections:** a form is split into sections that lock when signed. Required sections must be filled at the first signing. Templates in the **Hand-out log** category let signers add optional sections from the same link after completion.
 * **Name check:** signing links are random tokens. Opening one also requires the signer's registered full name. Matching ignores case, accents and ü/ue-style spellings. After 10 wrong names (configurable) the link is locked. The name is not secret, so this is a check on top of the link, not an independent authentication factor: whoever holds the link and knows the name can sign.
 * **Validity:** a template can be valid for N days (for example 365 for an event waiver). The bot asks for a new signature only when no valid document exists.
 * **Lightweight storage:** SQLite. Values are stored as text and signatures as small PNGs. PDFs are rebuilt on demand, with an audit page listing every signing round (time, IP, user agent, name check).
@@ -14,7 +14,7 @@ A self-hosted alternative to DocuSeal, built for Discord communities.
 * **General links + QR codes:** one link per template for everyone, e.g. printed at the entrance. People scan it, type their name and zip code, and either sign on the spot or see that they already have a valid signature. The zip code must match the one on file, so a name alone is not enough to sign for someone.
 * **Backups:** scheduled snapshots of signing data and template PDFs, plus the calendar database when events are enabled. Restores invalidate credentials and signing links from the snapshot.
 * **Optional Discord bot:** handles waiver checks, equipment hand-outs, relinking a lost account, and opening authenticated event commands.
-* **Optional events:** schedule events, share RSVP links, publish a subscribable calendar, and manage events via a scoped API. Event records, RSVPs, calendar credentials, and event API keys use separate SQLite storage.
+* **Optional calendar:** manage events in the standalone calendar, subscribe to its feeds, and open events from Discord. The calendar stores its records in a separate SQLite database.
 * **Auth:** login goes through **authentik** (OIDC). Roles come from authentik groups. Public signing pages (`/s/<token>` and `/p/<token>`) use the signing-link flow.
 
 ```
@@ -69,7 +69,7 @@ docker compose --profile calendar up -d --no-build calendar
 3. Create two groups and add your users to them:
    * `pdfsign-admins` – everything, including API tokens, DocuSeal import, export to disk and deleting data
    * `pdfsign-staff` – templates, documents, people, sending links, ZIP export
-   These two groups grant signing access. To use other names, set `OIDC_ADMIN_GROUP` / `OIDC_STAFF_GROUP`. An optional third group can grant event viewing and RSVP access.
+   These two groups grant signing access. To use other names, set `OIDC_ADMIN_GROUP` / `OIDC_STAFF_GROUP`.
 4. Put the values into `.env`:
    ```
    OIDC_ISSUER=https://auth.example.com/application/o/pdfsign/
@@ -108,29 +108,27 @@ Set `EVENTS_ENABLED=true` in the root `.env`. Generate three distinct URL-safe s
 
 To use an existing standalone calendar, set `CALENDAR_URL` in pdfsign to the calendar origin reachable from the pdfsign container. Set the same `CALENDAR_PDFSIGN_TOKEN` on both services, restart the calendar, and start pdfsign and the bot with `docker compose up -d --build pdfsign bot`. Use HTTPS if the connection leaves a trusted private network.
 
-The standalone calendar web app has its own authentik sign-in and personal calendars. See [its README](calendar/README.md#sign-in-with-authentik).
+Manage events and subscriptions in the standalone calendar. It has its own authentik sign-in and group settings. Open **Status** in pdfsign to check the calendar API connection and see recent connection errors. See [calendar setup](calendar/README.md#sign-in-with-authentik).
 
-Open **Events** after logging in to pdfsign. Admins and staff can create, edit, and cancel events. To let community members view events and RSVP, create a group in Authentik and set `OIDC_EVENT_GROUP` to its name. This group grants access to events only.
-
-Set the bot's `PUBLIC_URL` to the public HTTPS address of pdfsign. These commands send an Authentik-protected link by DM. The browser uses the same session as the signing app and asks for confirmation before saving or cancelling an event.
+Set `CALENDAR_PUBLIC_URL` to the public calendar origin in both the calendar and the bot. The bot checks the calendar connection through pdfsign and sends an authentik-protected calendar link by DM.
 
 | Command | Action |
 | --- | --- |
-| `!event list` | Browse upcoming, in-progress, ended, and cancelled events |
+| `!event list` | Open the default shared calendar |
 | `!event create` | Open the new event form |
-| `!event show <id>` | Open an event and RSVP |
+| `!event show <id>` | Open an event on the default shared calendar |
 | `!event edit <id>` | Open the event editor |
 | `!event cancel <id>` | Review and confirm cancellation |
 
-The event ID is the last segment of its page URL. Use **Copy event link** to share a link with attendees. Timed events display in each visitor's browser time zone. The event-enabled bot checks the calendar connection before logging in and before sending event links. Signing-only deployments can leave events disabled. The existing Discord scheduled-event watcher continues to handle signing waivers for native Discord events.
+Use **Copy event link** on an event to get its shareable link. The `event` query parameter contains the event ID. The Discord scheduled-event watcher also handles signing waivers for native Discord events.
 
 #### Calendar subscriptions
 
-An admin can generate and revoke a private iCalendar feed under **Events → Calendars & API**. Use **Subscribe by URL** or **Add by URL** in a calendar client. The feed includes scheduled events and their cancellations, with a 90-day history. Changes from either web app or API appear when the client next refreshes. Keep the URL private because it grants read access to all event titles, times, locations, and descriptions.
+Open a calendar and choose **Subscribe** to copy its private iCalendar link. Use **Subscribe by URL** or **Add by URL** in your calendar client. Keep the URL private because it grants read access to the calendar's event details.
 
 #### Event integration API
 
-An admin can issue **Read-only** or **Read/write** event tokens under **Events → Calendars & API**. Send `Authorization: Bearer <event-token>` with each request.
+Clients using the scoped event API send `Authorization: Bearer <event-token>` with each request. For headless credential management, administrators can use `GET` and `POST /api/admin/events/credentials` and `DELETE /api/admin/events/credentials/{id}` with an authenticated pdfsign admin session. To issue a credential, send a JSON object with a `name` and a `scope` of `read`, `write`, or `calendar`.
 
 | Request | Effect |
 | --- | --- |
@@ -141,13 +139,13 @@ An admin can issue **Read-only** or **Read/write** event tokens under **Events �
 
 Create and update bodies use `title`, `starts_at`, `ends_at`, optional `description` and `location`, and `status` (`scheduled` by default or `cancelled`). Timed events use RFC 3339 with an offset, such as `2026-12-07T18:00:00+01:00`. For an all-day event, set `all_day: true` and use `YYYY-MM-DD` dates with an exclusive end. The returned `phase` is `upcoming`, `ongoing`, `ended`, or `cancelled`. On a `409 stale_revision`, fetch the latest record before retrying. Send the same `Idempotency-Key` when retrying a create. Reusing the key with different input returns `409`.
 
-The calendar service stores events, RSVPs, scoped credentials, and pending webhooks in `calendar.sqlite` in the calendar volume. Both apps read and write it through the calendar service. When events are enabled, pdfsign backups include this database.
+The calendar service stores its data in `calendar.sqlite` in the calendar volume. When events are enabled, pdfsign backups include this database.
 
 ### Setting up the two use cases
 
 **Event waiver:** create a template with slug `event-waiver` and set *Valid for* to 365 days. Use one required section with the fields Name (autofill: registered name), Date and Signature.
 
-**Equipment:** create a template with slug `equipment` and leave validity empty (forever). Use a required section *Recipient* (name, date, signature). Then build one optional section for the first row: item (*Select* with your fixed equipment list), quantity (number), date and signature. Use **Sections → Repeat below…** to copy that row down the page. On the first hand-out the recipient signs the recipient section plus row 1. On later hand-outs they open the same link (via `/equipment` or the DM from `/handout`), fill in the next free row and sign it. Signed rows cannot be changed.
+**Equipment:** set the template's slug to `equipment`, choose the **Hand-out log** category, and leave validity empty for a log that never expires. Use a required **Recipient** section and one optional section per hand-out. For each optional section, add item, quantity, date, and signature fields. Use **Sections → Repeat below…** to copy a row down the page. The recipient signs the required section and the first hand-out, then reopens the same link for each later hand-out. Staff can also open **Add hand-out entry** from the completed document. Each submitted row locks and gets its own audit entry. Existing templates start in the **Standard** category after upgrading. Set existing equipment templates to **Hand-out log** to continue them.
 
 ### General links / QR codes
 
@@ -157,7 +155,7 @@ In the template editor, **General links & QR codes → Create link**, then **QR*
 2. A registered person with that name and zip code: they continue as that person.
 3. Nobody with that name and zip code: a new person is created. Each client can create at most 10 new people per 10 minutes.
 4. A person with that name but no zip code on file: the signer is asked to get staff help rather than the app guessing. Add the zip code under **People** (the People page marks namesakes without one with *same name · no zip!*).
-5. Valid signature already present: "You're all set". Otherwise they sign on the spot. On a shared tablet, *Done — next person* resets the page.
+5. A valid signature shows "You're all set". If a hand-out log still has unsigned entries, the signer can open it and submit another entry. On a shared tablet, *Done - next person* resets the page.
 
 The signing page opened from a QR link uses a temporary `qr-…` address that ends with the two-hour signing session. It never shows the person's personal signing link.
 
@@ -250,8 +248,7 @@ GET  /api/v1/submissions/{id}/pdf
 | `OIDC_ISSUER`, `OIDC_CLIENT_ID`, `OIDC_CLIENT_SECRET` | – | authentik provider |
 | `OIDC_SCOPES` | `openid profile email` | |
 | `OIDC_ADMIN_GROUP` / `OIDC_STAFF_GROUP` | `pdfsign-admins` / `pdfsign-staff` | |
-| `OIDC_EVENT_GROUP` | unset | authentik group for viewing events and RSVPing |
-| `EVENTS_ENABLED` | `false` | Enables event commands, API, and feeds backed by the calendar service |
+| `EVENTS_ENABLED` | `false` | Enables the bot's calendar commands and the calendar-backed API and feeds |
 | `CALENDAR_URL` | `http://calendar:3090` in Compose | Internal HTTP(S) origin for the calendar service |
 | `CALENDAR_PDFSIGN_TOKEN` | — | Shared service credential configured in both pdfsign and the calendar |
 | `DATA_DIR` / `EXPORT_DIR` | `/data` / `/export` | |

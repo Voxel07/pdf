@@ -138,15 +138,16 @@ async function privateReply(message: Message, payload: string | MessageCreateOpt
 function eventCommand(args: string, eventsUrl: URL) {
   const [action = '', id, ...extra] = args.toLowerCase().split(/\s+/);
   const url = new URL(eventsUrl);
+  url.searchParams.set('calendar', 'shared');
   if (!id && ['', 'list', 'create'].includes(action)) {
-    if (action === 'create') url.pathname += '/new';
+    if (action === 'create') url.searchParams.set('action', 'create');
   } else if (id && extra.length === 0 && /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(id) && ['show', 'edit', 'cancel'].includes(action)) {
-    url.pathname += '/' + id;
+    url.searchParams.set('event', id);
     if (action !== 'show') url.searchParams.set('action', action);
   } else {
     return null;
   }
-  return { content: 'Continue in pdfsign with your Authentik account.', components: [linkRow(url.toString(), 'Open events')] };
+  return { content: 'Open the calendar with your authentik account.', components: [linkRow(url.toString(), 'Open calendar')] };
 }
 
 async function handleCommand(message: Message, command: string, args: string) {

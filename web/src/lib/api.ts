@@ -60,7 +60,7 @@ export interface CurrentUser {
   username: string;
   name: string;
   email: string | null;
-  role: 'admin' | 'staff' | 'attendee';
+  role: 'admin' | 'staff';
 }
 
 export async function downloadBlob(blob: Blob, filename: string) {
@@ -125,6 +125,7 @@ export interface Template {
   slug: string;
   name: string;
   description: string;
+  category: 'standard' | 'handout';
   validity_days: number | null;
   page_count: number;
   pdf_sha256: string;

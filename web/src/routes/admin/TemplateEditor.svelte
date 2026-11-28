@@ -213,6 +213,7 @@
         name: t.name,
         slug: t.slug,
         description: t.description,
+        category: t.category,
         validity_days: t.validity_days || null,
         sections: t.sections,
         fields: t.fields,
@@ -412,6 +413,16 @@
         <div class="field"><label for="tn">Name</label><input id="tn" bind:value={t.name} oninput={touch} /></div>
         <div class="field"><label for="tsl">Slug (used by the API / bot)</label><input id="tsl" bind:value={t.slug} oninput={touch} /></div>
         <div class="field"><label for="td">Description (shown to signer)</label><textarea id="td" rows="2" bind:value={t.description} oninput={touch}></textarea></div>
+        <div class="field">
+          <label for="template-category">Category</label>
+          <select id="template-category" bind:value={t.category} onchange={touch}>
+            <option value="standard">Standard</option>
+            <option value="handout">Hand-out log</option>
+          </select>
+          {#if t.category === 'handout'}
+            <p class="small muted">Signers can add unsigned entries after completion. Use an optional section for each hand-out.</p>
+          {/if}
+        </div>
         <div class="field"><label for="tv">Valid for (days, empty = forever)</label>
           <input id="tv" type="number" min="1" value={t.validity_days ?? ''} oninput={(e) => { const v = (e.target as HTMLInputElement).value; t!.validity_days = v === '' ? null : +v; touch(); }} />
         </div>
@@ -430,7 +441,7 @@
 
       <div class="card">
         <div class="row"><h3 class="grow" style="margin:0">Sections</h3><button class="small" onclick={addSection}>+ Add</button></div>
-        <p class="small muted">Each section is signed and locked on its own. Required sections must be done on the first signing; optional ones can be filled later by opening the same link again.</p>
+        <p class="small muted">Each section locks when signed. Required sections must be filled at the first signing.</p>
         {#each t.sections as s (s.id)}
           <div class="section" style="--c:{sectionColor(s.id)}">
             <div class="row">

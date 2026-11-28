@@ -55,6 +55,7 @@ pub fn router() -> Router<AppState> {
         .route("/docuseal/templates", post(docuseal_templates))
         .route("/docuseal/import", get(docuseal_import_status).post(docuseal_import))
         .route("/activity", get(activity_list))
+        .route("/status", get(connection_status))
         .route("/templates/{id}/duplicate", post(duplicate))
         .route("/backup", get(backup_overview))
         .route("/backup/config", axum::routing::put(backup_config))
@@ -69,8 +70,8 @@ pub fn router() -> Router<AppState> {
 async fn me(SessionUser(u): SessionUser, State(st): State<AppState>) -> Json<Value> {
     Json(json!({
         "user": u, "public_url": st.cfg.public_url,
-        "export_dir": u.is_staff().then_some(&st.cfg.export_dir),
-        "version": crate::version(), "events_enabled": st.cfg.events_enabled,
+        "export_dir": st.cfg.export_dir,
+        "version": crate::version(),
     }))
 }
 
@@ -418,6 +419,9 @@ async fn submission(_u: Staff, State(st): State<AppState>, Path(id): Path<String
     let t = get_template(&st.pool, &s.template_id).await?;
     let mut v = submission_json(&st, &s, &t).await?;
     let values = load_values(&st.pool, &s.id).await?;
+    let rounds = load_rounds(&st.pool, &s.id).await?;
+    v["can_add_handout_entries"] = json!(s.failed_attempts < st.cfg.max_name_attempts
+        && can_add_handout_entries(&t, &s, &done_sections(&t, &values, &rounds)));
     let b64 = base64::engine::general_purpose::STANDARD;
     v["values"] = json!(values
         .iter()
@@ -434,7 +438,7 @@ async fn submission(_u: Staff, State(st): State<AppState>, Path(id): Path<String
             })
         })
         .collect::<Vec<_>>());
-    v["rounds"] = json!(load_rounds(&st.pool, &s.id).await?);
+    v["rounds"] = json!(rounds);
     v["sections"] = json!(t.sections);
     v["discord_accounts"] = json!(discord_accounts(&st.pool, &s.person_id).await?);
     Ok(Json(v))
@@ -694,16 +698,25 @@ async fn docuseal_import_status(_u: AdminUser, State(st): State<AppState>) -> Js
 
 async fn activity_list(_u: Staff, State(st): State<AppState>, Query(f): Query<activity::Filter>) -> AppResult<Json<Value>> {
     let entries = activity::list(&st.pool, &f).await?;
-    let (errors_24h,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM activity_log WHERE level = 'error' AND created_at >= ?")
+    let (errors_24h,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM activity_log WHERE category <> 'connection' AND level = 'error' AND created_at >= ?")
         .bind((chrono::Utc::now() - chrono::Duration::hours(24)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
         .fetch_one(&st.pool)
         .await?;
-    let categories: Vec<(String,)> = sqlx::query_as("SELECT DISTINCT category FROM activity_log ORDER BY category").fetch_all(&st.pool).await?;
+    let categories: Vec<(String,)> = sqlx::query_as("SELECT DISTINCT category FROM activity_log WHERE category <> 'connection' ORDER BY category").fetch_all(&st.pool).await?;
     Ok(Json(json!({
         "entries": entries,
         "errors_24h": errors_24h,
         "categories": categories.into_iter().map(|c| c.0).collect::<Vec<_>>(),
     })))
+}
+
+async fn connection_status(_u: Staff, State(st): State<AppState>) -> AppResult<Response> {
+    let (status, detail) = crate::events::connection_status(&st).await;
+    let body = Json(json!({
+        "calendar": { "status": status, "detail": detail, "checked_at": now() },
+        "entries": activity::connection_errors(&st.pool).await?,
+    }));
+    Ok(([(header::CACHE_CONTROL, "no-store")], body).into_response())
 }
 
 // ---------------------------------------------------------------------------------------
