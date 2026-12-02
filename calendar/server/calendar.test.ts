@@ -144,12 +144,15 @@ test('existing events move to the shared calendar and pdfsign never sees persona
       expect(feed.replace(/\r\n /g, '')).toContain('URL;VALUE=URI:https://calendar.example.com/?calendar=shared&event=00000000-0000-4000-8000-000000000001');
       // only the shared calendar feeds webhooks
       expect(store.nextDelivery(Date.now() + 1000)).toBeNull();
+      store.saveCalendarToken(personal.id, 'test-hash', new Date().toISOString());
       store.snapshot(join(dir, 'copy.sqlite'));
+      expect(store.findCalendarByToken('test-hash')).toBe(personal.id);
     } finally {
       store.close();
     }
     const copy = new Database(join(dir, 'copy.sqlite'));
     expect(copy.query('SELECT count(*) AS n FROM ui_sessions').get()).toEqual({ n: 0 });
+    expect(copy.query('SELECT count(*) AS n FROM calendar_api_tokens').get()).toEqual({ n: 0 });
     copy.close();
   } finally {
     rmSync(dir, { recursive: true, force: true });
@@ -174,7 +177,10 @@ test('upgrading the calendar database preserves personal calendars and stores ne
       expect(store.visibleCalendars('another-user')).toEqual([]);
       sharedId = store.createCalendar(owner, 'Additional shared', true).id;
       const input = parseEvent({ title: 'Shared meeting', starts_at: '2099-04-01', ends_at: '2099-04-02', all_day: true });
-      store.create(input, null, sharedId);
+      const created = store.create(input, 'fixture', sharedId);
+      const other = store.create(input, 'fixture', personalId);
+      expect(other.event.id).not.toBe(created.event.id);
+      expect(store.create(input, 'fixture', sharedId)).toMatchObject({ event: { id: created.event.id }, replay: true });
       expect(store.page(null, 10, 0).events).toEqual([]);
       expect(store.nextDelivery(Date.now() + 1000)).toBeNull();
     } finally {

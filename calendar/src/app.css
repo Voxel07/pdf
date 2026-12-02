@@ -223,7 +223,7 @@ dialog .dialog-calendar { margin-top: 2px; font-size: 0.85rem; }
 .date-fields { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
 
 .calendar-list { margin: 14px 0 0; padding: 0; list-style: none; border: 1px solid var(--border); border-radius: var(--radius); }
-.calendar-list li { display: flex; align-items: center; gap: 6px; min-height: 44px; padding: 6px 10px; }
+.calendar-list li { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; min-height: 44px; padding: 6px 10px; }
 .calendar-list li + li { border-top: 1px solid var(--border); }
 .calendar-name { flex: 1; min-width: 0; overflow-wrap: anywhere; }
 .calendar-name.link { justify-content: flex-start; gap: 8px; padding: 4px 0; border: 0; background: transparent; font-weight: 600; white-space: normal; text-align: left; }

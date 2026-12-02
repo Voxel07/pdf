@@ -106,6 +106,15 @@ async function session(user: Record<string, unknown>) {
 
 const event = (title: string) => JSON.stringify({ title, starts_at: '2027-05-03', ends_at: '2027-05-06', all_day: true });
 
+function bearer(token: string) {
+  return (path: string, init: RequestInit = {}) => {
+    const headers = new Headers(init.headers);
+    headers.set('Authorization', 'Bearer ' + token);
+    if (init.body) headers.set('Content-Type', 'application/json');
+    return fetch(at('/api/v1' + path), { ...init, headers });
+  };
+}
+
 test('signing in requires the configured group and a callback from the same browser', async () => {
   expect((await fetch(at('/api/v1/session'))).status).toBe(401);
   expect(await (await fetch(at('/api/v1/session'))).json()).toMatchObject({ sign_in: true });
@@ -131,7 +140,7 @@ test('each user has their own calendars and the shared calendar follows the admi
   const alicePersonal = aliceSession.calendars[1].id;
   const bobPersonal = bobSession.calendars[1].id;
 
-  // Personal events stay private: other users and the admin token cannot read or change them.
+  // Other browser users cannot access personal events. The instance admin token can.
   const created = await alice(`/events?calendar=${alicePersonal}`, { method: 'POST', body: event('Holiday') });
   expect(created.status).toBe(201);
   const { id } = await created.json();
@@ -141,7 +150,7 @@ test('each user has their own calendars and the shared calendar follows the admi
   expect((await bob('/events/' + id)).status).toBe(404);
   expect((await bob('/events/' + id, { method: 'DELETE' })).status).toBe(404);
   const admin = { Authorization: 'Bearer ' + adminToken };
-  expect((await fetch(at('/api/v1/events/' + id), { headers: admin })).status).toBe(404);
+  expect((await fetch(at('/api/v1/events/' + id), { headers: admin })).status).toBe(200);
   expect((await (await fetch(at('/api/v1/events'), { headers: admin })).json()).events).toHaveLength(0);
 
   // Bob can read the shared calendar but only an admin-group member can write to it.
@@ -219,15 +228,70 @@ test('shared editors manage additional calendars and signed-in readers can subsc
   expect(await (await fetch(feed)).text()).toContain('SUMMARY:Operations meeting');
   expect(await (await fetch(at(`/feeds/${feedToken}.ics`))).text()).not.toContain('Operations meeting');
 
-  const admin = { Authorization: 'Bearer ' + adminToken };
-  expect((await fetch(at('/api/v1' + events), { headers: admin })).status).toBe(404);
-  expect((await fetch(at(`/api/v1/events/${id}`), { headers: admin })).status).toBe(404);
-  expect((await fetch(at('/api/v1/calendars'), {
-    ...create, headers: { ...admin, 'Content-Type': 'application/json' },
-  })).status).toBe(403);
+  const admin = bearer(adminToken);
+  expect((await admin(events)).status).toBe(200);
+  expect((await admin(`/events/${id}`)).status).toBe(200);
+  const adminCalendar = await admin('/calendars', create);
+  expect(adminCalendar.status).toBe(201);
+  const adminId = (await adminCalendar.json()).id;
+  expect((await admin('/calendars/' + adminId, { method: 'DELETE' })).status).toBe(204);
 
   expect((await otherEditor(path, { method: 'DELETE' })).status).toBe(204);
   expect((await reader(events)).status).toBe(404);
   expect((await reader(`/events/${id}`)).status).toBe(404);
   expect((await fetch(feed)).status).toBe(404);
+});
+
+test('calendar API tokens have one calendar of access and can be rotated or revoked', async () => {
+  const owner = await session({ sub: 'token-owner', name: 'Owner', groups: ['calendar-users'] });
+  const editor = await session({ sub: 'token-editor', name: 'Editor', groups: ['calendar-users', 'calendar-admins'] });
+  const admin = bearer(adminToken);
+  const calendars = (await (await owner('/calendars')).json()).calendars;
+  const personal = calendars.find((calendar: { personal: boolean }) => calendar.personal).id;
+  const path = `/calendars/${personal}`;
+  const tokenPath = path + '/token';
+  const generate = { method: 'POST' };
+
+  expect((await editor(tokenPath, generate)).status).toBe(404);
+  expect((await owner('/calendars/shared/token', generate)).status).toBe(403);
+  expect((await owner(tokenPath, { ...generate, headers: { 'Sec-Fetch-Site': 'cross-site' } })).status).toBe(403);
+  const minted = await owner(tokenPath, generate);
+  expect(minted.status).toBe(201);
+  expect(minted.headers.get('Cache-Control')).toBe('no-store');
+  const { token, created_at } = await minted.json();
+  expect(token).toMatch(/^[A-Za-z0-9_-]{43}$/);
+  expect(await (await owner(tokenPath)).json()).toEqual({ created_at });
+
+  const scoped = bearer(token);
+  expect(await (await scoped('/calendars')).json()).toEqual({
+    calendars: [{ id: personal, name: 'Personal', personal: true, writable: true }],
+  });
+  expect((await scoped('/settings')).status).toBe(403);
+  expect((await scoped(tokenPath, generate)).status).toBe(403);
+  expect((await scoped(path, { method: 'DELETE' })).status).toBe(403);
+  expect((await scoped('/events?calendar=shared')).status).toBe(403);
+  const created = await scoped('/events', { method: 'POST', body: event('Private meeting') });
+  expect(created.status).toBe(201);
+  const { id } = await created.json();
+  const eventPath = `/events/${id}?calendar=${personal}`;
+  expect((await scoped(eventPath, { method: 'PUT', body: event('Updated meeting') })).status).toBe(200);
+  expect(await (await admin('/events?calendar=' + personal)).json()).toMatchObject({
+    events: [{ title: 'Updated meeting', id }],
+  });
+  const foreign = await admin('/events', { method: 'POST', body: event('Shared meeting') });
+  const foreignId = (await foreign.json()).id;
+  expect((await scoped('/events/' + foreignId, { method: 'DELETE' })).status).toBe(404);
+
+  const replacement = await admin(tokenPath, generate);
+  expect(replacement.status).toBe(201);
+  const replacementClient = bearer((await replacement.json()).token);
+  expect((await scoped('/events')).status).toBe(401);
+  expect((await replacementClient(eventPath, { method: 'DELETE' })).status).toBe(204);
+  expect((await owner(tokenPath, { method: 'DELETE' })).status).toBe(204);
+  expect((await replacementClient('/events')).status).toBe(401);
+
+  const next = bearer((await (await owner(tokenPath, generate)).json()).token);
+  expect((await owner(path, { method: 'DELETE' })).status).toBe(204);
+  expect((await next('/events')).status).toBe(401);
+  expect((await admin('/events/' + foreignId, { method: 'DELETE' })).status).toBe(204);
 });

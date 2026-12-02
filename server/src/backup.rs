@@ -514,6 +514,7 @@ async fn retire_calendar_credentials(path: &Path) -> anyhow::Result<()> {
     let mut tx = conn.begin().await?;
     clear_tables(&mut tx, &[
         ("event_credentials", "DELETE FROM event_credentials"),
+        ("calendar_api_tokens", "DELETE FROM calendar_api_tokens"),
         ("webhook_outbox", "DELETE FROM webhook_outbox"),
     ]).await?;
     tx.commit().await?;

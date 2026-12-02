@@ -134,10 +134,12 @@ export function openCalendar(filename: string, webhookEnabled: boolean) {
       deleted_at TEXT
     );
     CREATE INDEX IF NOT EXISTS events_starts ON events(starts_at, id);
-    CREATE TABLE IF NOT EXISTS create_requests (
-      key TEXT PRIMARY KEY,
+    CREATE TABLE IF NOT EXISTS calendar_create_requests (
+      calendar_id TEXT NOT NULL,
+      key TEXT NOT NULL,
       request TEXT NOT NULL,
-      response TEXT NOT NULL
+      response TEXT NOT NULL,
+      PRIMARY KEY (calendar_id, key)
     );
     CREATE TABLE IF NOT EXISTS webhook_outbox (
       id TEXT PRIMARY KEY,
@@ -199,6 +201,11 @@ export function openCalendar(filename: string, webhookEnabled: boolean) {
         is_shared INTEGER NOT NULL DEFAULT 0 CHECK (is_shared IN (0, 1))
       );
       CREATE INDEX IF NOT EXISTS calendars_owner ON calendars(owner, created_at);
+      CREATE TABLE IF NOT EXISTS calendar_api_tokens (
+        calendar_id TEXT PRIMARY KEY NOT NULL,
+        token_hash TEXT NOT NULL UNIQUE,
+        created_at TEXT NOT NULL
+      );
       CREATE TABLE IF NOT EXISTS calendar_users (
         sub TEXT PRIMARY KEY NOT NULL,
         name TEXT NOT NULL,
@@ -239,10 +246,10 @@ export function openCalendar(filename: string, webhookEnabled: boolean) {
   `);
   const delivered = db.query('DELETE FROM webhook_outbox WHERE id = ?');
   const retry = db.query('UPDATE webhook_outbox SET attempts = ?, next_attempt = ? WHERE id = ?');
-  const findRequest = db.query<{ request: string; response: string }, [string]>(
-    'SELECT request, response FROM create_requests WHERE key = ?',
+  const findRequest = db.query<{ request: string; response: string }, [string, string]>(
+    'SELECT request, response FROM calendar_create_requests WHERE calendar_id = ? AND key = ?',
   );
-  const saveRequest = db.query('INSERT INTO create_requests (key, request, response) VALUES (?, ?, ?)');
+  const saveRequest = db.query('INSERT INTO calendar_create_requests (calendar_id, key, request, response) VALUES (?, ?, ?, ?)');
   const insert = db.query(`
     INSERT INTO events (id, title, description, location, starts_at, ends_at, all_day, status, created_at, updated_at, calendar_id)
     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -301,9 +308,7 @@ export function openCalendar(filename: string, webhookEnabled: boolean) {
         return { event: get(previous.event_id), replay: true };
       }
     } else if (key) {
-      // Keys for additional calendars are scoped to their calendar ID.
-      if (calendar !== SHARED) key = `${calendar}:${key}`;
-      const previous = findRequest.get(key);
+      const previous = findRequest.get(calendar, key);
       if (previous) {
         const previousInput = parseEvent(JSON.parse(previous.request));
         if (JSON.stringify(previousInput) !== JSON.stringify(input)) {
@@ -318,7 +323,7 @@ export function openCalendar(filename: string, webhookEnabled: boolean) {
       Number(input.all_day), input.status, now, now, calendar);
     const event = get(id, calendar);
     if (key && actor) savePdfsignRequest.run(actor, key, fingerprint!, id);
-    else if (key) saveRequest.run(key, JSON.stringify(input), JSON.stringify(event));
+    else if (key) saveRequest.run(calendar, key, JSON.stringify(input), JSON.stringify(event));
     recordChange('event.created', event, calendar);
     return { event, replay: false };
   });
@@ -355,6 +360,8 @@ export function openCalendar(filename: string, webhookEnabled: boolean) {
   const visibleCalendars = db.query<StoredCalendar, [string]>(
     'SELECT * FROM calendars WHERE owner = ? OR is_shared = 1 ORDER BY is_shared DESC, created_at, id',
   );
+  const allCalendars = db.query<StoredCalendar, []>('SELECT * FROM calendars ORDER BY is_shared DESC, created_at, id');
+  const revokeCalendarToken = db.query('DELETE FROM calendar_api_tokens WHERE calendar_id = ?');
   const insertCalendar = db.query('INSERT INTO calendars (id, owner, name, created_at, is_shared) VALUES (?, ?, ?, ?, ?)');
 
   const createCalendar = db.transaction((owner: string, name: string, shared = false) => {
@@ -371,7 +378,8 @@ export function openCalendar(filename: string, webhookEnabled: boolean) {
   const deleteCalendar = db.transaction((id: string) => {
     if (!findStoredCalendar.get(id)) throw new HttpError(404, 'Calendar not found.');
     db.query('DELETE FROM events WHERE calendar_id = ?').run(id);
-    db.query('DELETE FROM create_requests WHERE substr(key, 1, ?) = ?').run(id.length + 1, id + ':');
+    db.query('DELETE FROM calendar_create_requests WHERE calendar_id = ?').run(id);
+    revokeCalendarToken.run(id);
     db.query('DELETE FROM calendars WHERE id = ?').run(id);
   });
 
@@ -408,7 +416,21 @@ export function openCalendar(filename: string, webhookEnabled: boolean) {
     erase: erase.immediate,
     ownCalendars: (owner: string) => ownCalendars.all(owner),
     visibleCalendars: (owner: string) => visibleCalendars.all(owner),
+    allCalendars: () => allCalendars.all(),
     findStoredCalendar: (id: string) => findStoredCalendar.get(id),
+    findCalendarByToken: (hash: string) => db.query<{ calendar_id: string }, [string]>(
+      'SELECT calendar_id FROM calendar_api_tokens WHERE token_hash = ?',
+    ).get(hash)?.calendar_id,
+    calendarTokenCreatedAt: (id: string) => db.query<{ created_at: string }, [string]>(
+      'SELECT created_at FROM calendar_api_tokens WHERE calendar_id = ?',
+    ).get(id)?.created_at ?? null,
+    saveCalendarToken(id: string, hash: string, createdAt: string) {
+      db.query(`
+        INSERT INTO calendar_api_tokens (calendar_id, token_hash, created_at) VALUES (?, ?, ?)
+        ON CONFLICT (calendar_id) DO UPDATE SET token_hash = excluded.token_hash, created_at = excluded.created_at
+      `).run(id, hash, createdAt);
+    },
+    revokeCalendarToken: (id: string) => revokeCalendarToken.run(id),
     createCalendar: createCalendar.immediate,
     renameCalendar(id: string, name: string) {
       const renamed = db.query<StoredCalendar, [string, string]>('UPDATE calendars SET name = ? WHERE id = ? RETURNING *').get(name, id);
@@ -486,10 +508,10 @@ export function openCalendar(filename: string, webhookEnabled: boolean) {
     retry: (id: string, attempts: number, when: number | null) => retry.run(attempts, when, id),
     snapshot(path: string) {
       db.query('VACUUM INTO ?').run(path);
-      // Backups never carry sign-ins.
+      // Restores require new sign-ins and new calendar API tokens.
       const copy = new Database(path, { strict: true });
       try {
-        copy.exec('DELETE FROM ui_sessions; DELETE FROM oidc_logins; VACUUM;');
+        copy.exec('DELETE FROM ui_sessions; DELETE FROM oidc_logins; DELETE FROM calendar_api_tokens; VACUUM;');
       } finally {
         copy.close();
       }

@@ -51,7 +51,13 @@ Use **Subscribe** in the app to copy the read-only iCalendar URL of the open cal
 
 ## Event API
 
-Send `Authorization: Bearer <CALENDAR_ADMIN_TOKEN>` with every request. The admin token reads and writes the default shared calendar. Use `Content-Type: application/json` for requests with a body.
+Send `Authorization: Bearer <token>` with every request. Use `Content-Type: application/json` for requests with a body.
+
+Open **Calendars**, select **API token** on the target calendar, and choose **Generate token**. Personal calendar owners and shared calendar editors can generate, rotate, and revoke the token. Copy the token and the calendar ID before closing the dialog. Each calendar has one active token. A calendar token can list, create, update, and delete events on that calendar. Rotating or revoking it immediately ends access for integrations using the old value.
+
+`CALENDAR_ADMIN_TOKEN` grants event access across all calendars, including personal calendars. Use `GET /api/v1/calendars` to find their IDs. For listing or creating events, use `/api/v1/events?calendar=<id>`. Omitting `calendar` selects the token's calendar or, for the admin token, the default shared calendar (`shared`). Event detail, update, and delete requests look up the event by ID. They also accept `?calendar=<id>` to verify its calendar.
+
+The admin token can also create shared calendars, rename and delete custom calendars, and manage per-calendar tokens. The token endpoint is `/api/v1/calendars/<id>/token`. `GET` returns the creation timestamp of the active token, `POST` replaces any active token and returns the new secret once, and `DELETE` revokes it.
 
 | Method | Path | Response |
 | --- | --- | --- |

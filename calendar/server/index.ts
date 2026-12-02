@@ -1,6 +1,6 @@
 import { mkdirSync } from 'node:fs';
 import { mkdtemp, readFile, rm, stat } from 'node:fs/promises';
-import { createHash, createHmac, timingSafeEqual } from 'node:crypto';
+import { createHash, createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import type { CalendarEvent, CalendarInfo } from '../src/lib/events';
@@ -19,10 +19,12 @@ interface Config {
   oidc?: OidcConfig;
 }
 
-/** The admin token is scoped to the default shared calendar. */
-type Principal = { kind: 'admin' } | { kind: 'user'; user: UiSession };
+type Principal = { kind: 'admin' } | { kind: 'user'; user: UiSession }
+  | { kind: 'calendar'; id: string; hash: string };
 
 const calendarId = '(?:shared|[0-9a-f-]{36})';
+const calendarIdPattern = new RegExp(`^${calendarId}$`);
+const calendarTokenPath = new RegExp(`^/api/v1/calendars/(${calendarId})/token$`);
 
 function digest(value: string) {
   return createHash('sha256').update(value).digest();
@@ -69,26 +71,32 @@ export function createCalendarServer(config: Config, filename: string, webDir: s
     ? `${config.publicUrl ?? ''}/feeds/${config.feedToken}.ics`
     : `${config.publicUrl ?? ''}/feeds/${calendar}/${feedSecret(calendar)}.ics`;
 
-  function calendarInfo(calendar: StoredCalendar, user: UiSession): CalendarInfo {
+  function calendarInfo(calendar: StoredCalendar, sharedEditor: boolean): CalendarInfo {
     const personal = calendar.is_shared === 0;
-    return { id: calendar.id, name: calendar.name, personal, writable: personal || user.shared_editor, feed_url: feedUrl(calendar.id) };
+    return { id: calendar.id, name: calendar.name, personal, writable: personal || sharedEditor, feed_url: feedUrl(calendar.id) };
   }
 
-  function calendars(principal: Principal): CalendarInfo[] {
-    const defaultCalendar: CalendarInfo = {
-      id: SHARED, name: config.name, personal: false, feed_url: feedUrl(SHARED),
-      writable: principal.kind === 'admin' || principal.user.shared_editor,
-    };
-    if (principal.kind === 'admin') return [defaultCalendar];
-    return [defaultCalendar, ...store.visibleCalendars(principal.user.sub).map((calendar) => calendarInfo(calendar, principal.user))];
+  function defaultCalendar(writable: boolean): CalendarInfo {
+    return { id: SHARED, name: config.name, personal: false, feed_url: feedUrl(SHARED), writable };
   }
 
-  /** Throws 404 for calendars the principal cannot see and 403 for read-only ones it must write. */
+  function calendars(principal: Exclude<Principal, { kind: 'calendar' }>): CalendarInfo[] {
+    const sharedEditor = principal.kind === 'admin' || principal.user.shared_editor;
+    const visible = principal.kind === 'admin' ? store.allCalendars() : store.visibleCalendars(principal.user.sub);
+    return [defaultCalendar(sharedEditor), ...visible.map((calendar) => calendarInfo(calendar, sharedEditor))];
+  }
+
+  /** Checks the token's scope before looking up calendar details. */
   function access(principal: Principal, id: string, write: boolean) {
+    if (principal.kind === 'calendar') {
+      if (principal.id !== id || store.findCalendarByToken(principal.hash) !== id) {
+        throw new HttpError(403, 'This token cannot access the specified calendar.');
+      }
+      return;
+    }
     if (id !== SHARED) {
-      if (principal.kind === 'admin') throw new HttpError(404, 'Calendar not found.');
       const calendar = store.findStoredCalendar(id);
-      if (!calendar || (!calendar.is_shared && calendar.owner !== principal.user.sub)) {
+      if (!calendar || (principal.kind === 'user' && !calendar.is_shared && calendar.owner !== principal.user.sub)) {
         throw new HttpError(404, 'Calendar not found.');
       }
       if (!calendar.is_shared) return;
@@ -98,9 +106,14 @@ export function createCalendarServer(config: Config, filename: string, webDir: s
     }
   }
 
-  function principalUser(principal: Principal) {
-    if (principal.kind !== 'user') throw new HttpError(403, 'Sign in to the web app to manage calendars.');
-    return principal.user;
+  function requireManager(principal: Principal): asserts principal is Exclude<Principal, { kind: 'calendar' }> {
+    if (principal.kind === 'calendar') throw new HttpError(403, 'This token can only manage events.');
+  }
+
+  function requestedCalendar(request: Request) {
+    const id = new URL(request.url).searchParams.get('calendar');
+    if (id !== null && !calendarIdPattern.test(id)) throw new HttpError(404, 'Calendar not found.');
+    return id;
   }
 
   async function snapshot() {
@@ -162,10 +175,15 @@ export function createCalendarServer(config: Config, filename: string, webDir: s
       const token = /^Bearer (.+)$/i.exec(request.headers.get('Authorization') ?? '')?.[1];
       let principal: Principal;
       if (token) {
-        if (!timingSafeEqual(digest(token), adminHash)) {
-          return json({ error: 'A valid admin token is required.' }, 401, { 'WWW-Authenticate': 'Bearer' });
+        const tokenDigest = digest(token);
+        if (timingSafeEqual(tokenDigest, adminHash)) {
+          principal = { kind: 'admin' };
+        } else {
+          const hash = tokenDigest.toString('hex');
+          const id = store.findCalendarByToken(hash);
+          if (!id) return json({ error: 'A valid API token is required.' }, 401, { 'WWW-Authenticate': 'Bearer' });
+          principal = { kind: 'calendar', id, hash };
         }
-        principal = { kind: 'admin' };
       } else {
         const user = auth.user(request);
         if (!user) {
@@ -179,33 +197,64 @@ export function createCalendarServer(config: Config, filename: string, webDir: s
       }
       if (pathname === '/api/v1/session') {
         if (method !== 'GET') return allow('GET');
-        const user = principalUser(principal);
+        if (principal.kind !== 'user') throw new HttpError(403, 'This endpoint requires a browser session.');
+        const { user } = principal;
         return json({ user: { name: user.name, shared_editor: user.shared_editor }, calendars: calendars(principal) });
       }
       if (pathname === '/api/v1/settings') {
         if (method !== 'GET') return allow('GET');
+        requireManager(principal);
         return json({ name: config.name, feed_url: feedUrl(SHARED) });
       }
       if (pathname === '/api/v1/calendars') {
+        if (method === 'GET' && principal.kind === 'calendar') {
+          const calendar = store.findStoredCalendar(principal.id);
+          const info = calendar ? calendarInfo(calendar, true) : defaultCalendar(true);
+          return json({ calendars: [{ id: info.id, name: info.name, personal: info.personal, writable: true }] });
+        }
+        requireManager(principal);
         if (method === 'GET') return json({ calendars: calendars(principal) });
         if (method !== 'POST') return allow('GET, POST');
-        const user = principalUser(principal);
         const body = await requestJson(request) as { name?: unknown; personal?: unknown } | null;
         const personal = body?.personal;
         if (personal !== undefined && typeof personal !== 'boolean') throw new HttpError(400, 'personal must be a boolean.');
-        if (personal === false && !user.shared_editor) throw new HttpError(403, 'You cannot create shared calendars.');
-        const created = store.createCalendar(user.sub, parseCalendarName(body?.name), personal === false);
-        return json(calendarInfo(created, user), 201);
+        if (principal.kind === 'admin' && personal === true) {
+          throw new HttpError(400, 'Sign in as the owner to create a personal calendar.');
+        }
+        const shared = principal.kind === 'admin' || personal === false;
+        const sharedEditor = principal.kind === 'admin' || principal.user.shared_editor;
+        if (shared && !sharedEditor) throw new HttpError(403, 'You cannot create shared calendars.');
+        const owner = principal.kind === 'admin' ? '' : principal.user.sub;
+        const created = store.createCalendar(owner, parseCalendarName(body?.name), shared);
+        return json(calendarInfo(created, sharedEditor), 201);
+      }
+      const tokenMatch = calendarTokenPath.exec(pathname);
+      if (tokenMatch) {
+        requireManager(principal);
+        const id = tokenMatch[1];
+        access(principal, id, true);
+        if (method === 'GET') return json({ created_at: store.calendarTokenCreatedAt(id) });
+        if (method === 'POST') {
+          const token = randomBytes(32).toString('base64url');
+          const created_at = new Date().toISOString();
+          store.saveCalendarToken(id, digest(token).toString('hex'), created_at);
+          return json({ token, created_at }, 201);
+        }
+        if (method === 'DELETE') {
+          store.revokeCalendarToken(id);
+          return new Response(null, { status: 204 });
+        }
+        return allow('GET, POST, DELETE');
       }
       const calendarMatch = /^\/api\/v1\/calendars\/([0-9a-f-]{36})$/.exec(pathname);
       if (calendarMatch) {
-        const user = principalUser(principal);
+        requireManager(principal);
         const id = calendarMatch[1];
         if (method === 'PATCH') {
           access(principal, id, true);
           const body = await requestJson(request) as { name?: unknown } | null;
           const renamed = store.renameCalendar(id, parseCalendarName(body?.name));
-          return json(calendarInfo(renamed, user));
+          return json(calendarInfo(renamed, principal.kind === 'admin' || principal.user.shared_editor));
         }
         if (method === 'DELETE') {
           access(principal, id, true);
@@ -215,8 +264,7 @@ export function createCalendarServer(config: Config, filename: string, webDir: s
         return allow('PATCH, DELETE');
       }
       if (pathname === '/api/v1/events') {
-        const calendar = new URL(request.url).searchParams.get('calendar') ?? SHARED;
-        if (!new RegExp(`^${calendarId}$`).test(calendar)) throw new HttpError(404, 'Calendar not found.');
+        const calendar = requestedCalendar(request) ?? (principal.kind === 'calendar' ? principal.id : SHARED);
         if (method === 'GET') {
           access(principal, calendar, false);
           return json({ events: store.list(calendar) });
@@ -227,14 +275,18 @@ export function createCalendarServer(config: Config, filename: string, webDir: s
         if (key !== null && !/^[A-Za-z0-9._:-]{1,128}$/.test(key)) {
           throw new HttpError(400, 'Idempotency-Key must be 1 to 128 characters and contain only letters, numbers, dots, underscores, colons or hyphens.');
         }
-        const { event, replay } = store.create(parseEvent(await requestJson(request)), key, calendar);
+        const input = parseEvent(await requestJson(request));
+        if (principal.kind === 'calendar') access(principal, calendar, true);
+        const { event, replay } = store.create(input, key, calendar);
         return eventResponse(event, replay ? 200 : 201, true);
       }
       const eventMatch = /^\/api\/v1\/events\/([0-9a-f-]{36})$/.exec(pathname);
       if (eventMatch) {
         const id = eventMatch[1];
+        const target = requestedCalendar(request);
+        if (target !== null) access(principal, target, false);
         const calendar = store.calendarOf(id);
-        if (!calendar) throw new HttpError(404, 'Event not found.');
+        if (!calendar || (target !== null && target !== calendar)) throw new HttpError(404, 'Event not found.');
         try {
           access(principal, calendar, false);
         } catch {
@@ -244,7 +296,9 @@ export function createCalendarServer(config: Config, filename: string, webDir: s
         if (method === 'GET') return eventResponse(store.get(id, calendar));
         if (method === 'PUT' || method === 'PATCH') {
           access(principal, calendar, true);
-          return eventResponse(store.edit(id, calendar, await requestJson(request), method === 'PATCH', revision));
+          const input = await requestJson(request);
+          if (principal.kind === 'calendar') access(principal, calendar, true);
+          return eventResponse(store.edit(id, calendar, input, method === 'PATCH', revision));
         }
         if (method === 'DELETE') {
           access(principal, calendar, true);

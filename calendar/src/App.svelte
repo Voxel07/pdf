@@ -43,6 +43,7 @@
   let editor = $state<HTMLDialogElement>();
   let subscription = $state<HTMLDialogElement>();
   let manager = $state<HTMLDialogElement>();
+  let tokenDialog = $state<HTMLDialogElement>();
   let feedInput = $state<HTMLInputElement>();
   let editing = $state<CalendarEvent>();
   let form = $state({ title: '', location: '', description: '', allDay: false, start: '', end: '' });
@@ -60,6 +61,11 @@
   let removing = $state<string>();
   let managerError = $state('');
   let managerBusy = $state(false);
+  let tokenCalendar = $state<CalendarInfo>();
+  let tokenCreatedAt = $state<string | null>(null);
+  let apiToken = $state('');
+  let tokenInput = $state<HTMLInputElement>();
+  let tokenAction = $state<'rotate' | 'revoke'>();
 
   onMount(() => { void loadSession(); });
 
@@ -90,6 +96,7 @@
       session = undefined;
       editor?.close();
       subscription?.close();
+      tokenDialog?.close();
       manager?.close();
       return true;
     }
@@ -383,6 +390,67 @@
     }
   }
 
+  function tokenPath(id: string) {
+    return '/calendars/' + id + '/token';
+  }
+
+  function openTokenDialog(calendar: CalendarInfo) {
+    void manage(
+      () => request<{ created_at: string | null }>(tokenPath(calendar.id)),
+      async ({ created_at }) => {
+        tokenCalendar = calendar;
+        tokenCreatedAt = created_at;
+        await tick();
+        tokenDialog?.showModal();
+      },
+    );
+  }
+
+  function saveToken() {
+    if (!tokenCalendar) return;
+    const path = tokenPath(tokenCalendar.id);
+    void manage(
+      () => request<{ created_at: string; token: string }>(path, { method: 'POST' }),
+      ({ created_at, token }) => {
+        tokenCreatedAt = created_at;
+        apiToken = token;
+        tokenAction = undefined;
+      },
+    );
+  }
+
+  function revokeToken() {
+    if (!tokenCalendar) return;
+    const path = tokenPath(tokenCalendar.id);
+    void manage(
+      () => request<void>(path, { method: 'DELETE' }),
+      () => {
+        tokenCreatedAt = null;
+        apiToken = '';
+        tokenAction = undefined;
+        notify('API token revoked');
+      },
+    );
+  }
+
+  function closeTokenDialog() {
+    tokenCalendar = undefined;
+    tokenCreatedAt = null;
+    apiToken = '';
+    tokenAction = undefined;
+    managerError = '';
+  }
+
+  async function copyToken() {
+    tokenInput?.select();
+    try {
+      await navigator.clipboard.writeText(apiToken);
+      notify('API token copied');
+    } catch {
+      // The selected token can also be copied using the browser.
+    }
+  }
+
   function createCalendar(event: SubmitEvent) {
     event.preventDefault();
     const name = newCalendarName.trim();
@@ -662,6 +730,9 @@
             {#if !calendar.personal}
               <span class="badge">{calendar.writable ? 'Shared' : 'Shared · view only'}</span>
             {/if}
+            {#if calendar.writable}
+              <button class="small ghost" disabled={managerBusy} onclick={() => openTokenDialog(calendar)}>API token</button>
+            {/if}
             {#if calendar.id !== 'shared' && calendar.writable}
               <button class="small ghost" disabled={managerBusy} onclick={() => { renaming = { id: calendar.id, name: calendar.name }; removing = undefined; }}>Rename</button>
               <button class="small ghost delete" disabled={managerBusy} onclick={() => { removing = calendar.id; renaming = undefined; }}>Delete</button>
@@ -684,6 +755,44 @@
     <div class="dialog-actions">
       <button onclick={() => manager?.close()}>Done</button>
     </div>
+  </dialog>
+
+  <dialog bind:this={tokenDialog} aria-labelledby="token-title" onclose={closeTokenDialog}
+    oncancel={(event) => { if (managerBusy) event.preventDefault(); }}>
+    <h2 id="token-title">{tokenCalendar?.name} API token</h2>
+    <p>Use this token to read and change events on this calendar.</p>
+    <label for="api-calendar-id">Calendar ID</label>
+    <input id="api-calendar-id" readonly value={tokenCalendar?.id ?? ''} onfocus={(event) => event.currentTarget.select()} />
+    {#if apiToken}
+      <label for="calendar-api-token">API token</label>
+      <div class="row">
+        <input id="calendar-api-token" readonly autocomplete="off" value={apiToken} bind:this={tokenInput} />
+        <button onclick={() => void copyToken()}>Copy token</button>
+      </div>
+      <p>Save the token now. It is shown only once.</p>
+    {:else if tokenCreatedAt}
+      <p>An API token is active for this calendar.</p>
+    {/if}
+    {#if managerError}<p class="error" role="alert">{managerError}</p>{/if}
+    {#if tokenAction}
+      <p>{tokenAction === 'rotate' ? 'Replace the active token?' : 'Revoke the active token?'} Integrations using it will lose access immediately.</p>
+      <div class="dialog-actions">
+        <button disabled={managerBusy} onclick={() => { tokenAction = undefined; }}>Cancel</button>
+        <button class="danger" disabled={managerBusy} onclick={tokenAction === 'rotate' ? saveToken : revokeToken}>
+          {tokenAction === 'rotate' ? 'Replace token' : 'Revoke token'}
+        </button>
+      </div>
+    {:else}
+      <div class="dialog-actions">
+        <button disabled={managerBusy} onclick={() => tokenDialog?.close()}>Done</button>
+        {#if tokenCreatedAt}
+          <button disabled={managerBusy} onclick={() => { tokenAction = 'revoke'; }}>Revoke</button>
+          <button disabled={managerBusy} onclick={() => { tokenAction = 'rotate'; }}>Rotate</button>
+        {:else}
+          <button class="primary" disabled={managerBusy} onclick={saveToken}>Generate token</button>
+        {/if}
+      </div>
+    {/if}
   </dialog>
 {/if}
 
