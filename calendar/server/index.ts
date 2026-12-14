@@ -1,11 +1,11 @@
 import { mkdirSync } from 'node:fs';
 import { mkdtemp, readFile, rm, stat } from 'node:fs/promises';
-import { createHash, createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
+import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import type { CalendarEvent, CalendarInfo } from '../src/lib/events';
 import { createAuth, issuerUrl, type OidcConfig } from './auth';
-import { HttpError, openCalendar, parseCalendarName, parseEvent, SHARED, type StoredCalendar, type UiSession } from './events';
+import { HttpError, matchesEtag, openCalendar, parseCalendarName, parseEvent, parseEventRange, SHARED, type StoredCalendar, type UiSession } from './events';
 import { handlePdfsign } from './pdfsign';
 import { startWebhookWorker, type WebhookConfig } from './webhooks';
 
@@ -24,6 +24,7 @@ type Principal = { kind: 'admin' } | { kind: 'user'; user: UiSession }
 
 const calendarId = '(?:shared|[0-9a-f-]{36})';
 const calendarIdPattern = new RegExp(`^${calendarId}$`);
+const calendarFeedPath = new RegExp(`^/api/v1/calendars/(${calendarId})/feed$`);
 const calendarTokenPath = new RegExp(`^/api/v1/calendars/(${calendarId})/token$`);
 
 function digest(value: string) {
@@ -57,19 +58,27 @@ function allow(methods: string) {
   return json({ error: 'Method not allowed.' }, 405, { Allow: methods });
 }
 
+function secureResponse(response: Response) {
+  response.headers.set('X-Frame-Options', 'DENY');
+  response.headers.set('X-Content-Type-Options', 'nosniff');
+  response.headers.set('Referrer-Policy', 'no-referrer');
+  const existing = response.headers.get('Content-Security-Policy');
+  response.headers.set('Content-Security-Policy', existing ? existing + "; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"
+    : "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'");
+  return response;
+}
+
 export function createCalendarServer(config: Config, filename: string, webDir: string, port: number, hostname: string) {
-  const store = openCalendar(filename, Boolean(config.webhook));
+  const store = openCalendar(filename, Boolean(config.webhook), config.oidc?.issuer);
   const adminHash = digest(config.adminToken);
   const feedHash = digest(config.feedToken);
   const pdfsignHash = config.pdfsignToken ? digest(config.pdfsignToken) : undefined;
   const auth = createAuth(config.oidc, config.publicUrl, store);
   let snapshotRunning = false;
 
-  // Additional calendar feed links are derived from the feed token.
-  const feedSecret = (calendar: string) => createHmac('sha256', config.feedToken).update('calendar:' + calendar).digest('base64url');
-  const feedUrl = (calendar: string) => calendar === SHARED
+  const feedUrl = (calendar: string, token?: string) => calendar === SHARED
     ? `${config.publicUrl ?? ''}/feeds/${config.feedToken}.ics`
-    : `${config.publicUrl ?? ''}/feeds/${calendar}/${feedSecret(calendar)}.ics`;
+    : token ? `${config.publicUrl ?? ''}/feeds/${calendar}/${token}.ics` : '';
 
   function calendarInfo(calendar: StoredCalendar, sharedEditor: boolean): CalendarInfo {
     const personal = calendar.is_shared === 0;
@@ -96,7 +105,7 @@ export function createCalendarServer(config: Config, filename: string, webDir: s
     }
     if (id !== SHARED) {
       const calendar = store.findStoredCalendar(id);
-      if (!calendar || (principal.kind === 'user' && !calendar.is_shared && calendar.owner !== principal.user.sub)) {
+      if (!calendar || (principal.kind === 'user' && !calendar.is_shared && (calendar.owner !== principal.user.sub || calendar.owner_issuer !== principal.user.issuer))) {
         throw new HttpError(404, 'Calendar not found.');
       }
       if (!calendar.is_shared) return;
@@ -123,7 +132,12 @@ export function createCalendarServer(config: Config, filename: string, webDir: s
     try {
       staging = await mkdtemp(join(tmpdir(), 'calendar-backup-'));
       const file = join(staging, 'calendar.sqlite');
-      store.snapshot(file);
+      const child = Bun.spawn([process.execPath, join(import.meta.dir, 'snapshot.ts'), resolve(filename), file], {
+        stdout: 'ignore', stderr: 'pipe',
+      });
+      const errors = new Response(child.stderr).text();
+      const [exitCode, errorText] = await Promise.all([child.exited, errors]);
+      if (exitCode !== 0) throw new Error('Calendar snapshot failed: ' + errorText.slice(0, 1000));
       if ((await stat(file)).size > 128 * 1024 * 1024) {
         throw new HttpError(413, 'The calendar snapshot exceeds 128 MiB.');
       }
@@ -157,14 +171,15 @@ export function createCalendarServer(config: Config, filename: string, webDir: s
     const feed = /^\/feeds\/([A-Za-z0-9_-]+)\.ics$/.exec(pathname);
     const calendarFeed = /^\/feeds\/([0-9a-f-]{36})\/([A-Za-z0-9_-]{43})\.ics$/.exec(pathname);
     const feedName = feed && timingSafeEqual(digest(feed[1]), feedHash) ? config.name
-      : calendarFeed && timingSafeEqual(digest(calendarFeed[2]), digest(feedSecret(calendarFeed[1])))
+      : calendarFeed && store.validCalendarFeed(calendarFeed[1], calendarFeed[2])
         ? store.findStoredCalendar(calendarFeed[1])?.name : undefined;
     if (feedName !== undefined) {
       if (method !== 'GET' && method !== 'HEAD') return allow('GET, HEAD');
+      const etag = store.feedEtag(feedName, calendarFeed?.[1]);
+      const headers = { 'Content-Type': 'text/calendar; charset=utf-8', 'Cache-Control': 'private, no-cache', ETag: etag };
+      if (matchesEtag(request, etag)) return new Response(null, { status: 304, headers });
       const body = method === 'HEAD' ? null : store.renderFeed(feedName, { calendar: calendarFeed?.[1] });
-      return new Response(body, {
-        headers: { 'Content-Type': 'text/calendar; charset=utf-8', 'Cache-Control': 'no-cache, private' },
-      });
+      return new Response(body, { headers });
     }
 
     if (pathname === '/auth/login') return method === 'GET' ? auth.login() : allow('GET');
@@ -228,6 +243,23 @@ export function createCalendarServer(config: Config, filename: string, webDir: s
         const created = store.createCalendar(owner, parseCalendarName(body?.name), shared);
         return json(calendarInfo(created, sharedEditor), 201);
       }
+      const feedMatch = calendarFeedPath.exec(pathname);
+      if (feedMatch) {
+        requireManager(principal);
+        const id = feedMatch[1];
+        access(principal, id, method !== 'GET');
+        if (method === 'GET') return json({ created_at: id === SHARED ? null : store.calendarFeedCreatedAt(id), feed_url: feedUrl(id) });
+        if (id === SHARED) throw new HttpError(400, 'Change CALENDAR_FEED_TOKEN to rotate the default shared feed.');
+        if (method === 'POST') {
+          const { token, created_at } = store.rotateCalendarFeed(id);
+          return json({ created_at, feed_url: feedUrl(id, token) }, 201);
+        }
+        if (method === 'DELETE') {
+          store.revokeCalendarFeed(id);
+          return new Response(null, { status: 204 });
+        }
+        return allow('GET, POST, DELETE');
+      }
       const tokenMatch = calendarTokenPath.exec(pathname);
       if (tokenMatch) {
         requireManager(principal);
@@ -267,7 +299,7 @@ export function createCalendarServer(config: Config, filename: string, webDir: s
         const calendar = requestedCalendar(request) ?? (principal.kind === 'calendar' ? principal.id : SHARED);
         if (method === 'GET') {
           access(principal, calendar, false);
-          return json({ events: store.list(calendar) });
+          return json({ events: store.list(calendar, parseEventRange(new URL(request.url).searchParams)) });
         }
         if (method !== 'POST') return allow('GET, POST');
         access(principal, calendar, true);
@@ -333,11 +365,11 @@ export function createCalendarServer(config: Config, filename: string, webDir: s
     maxRequestBodySize: 32 * 1024,
     async fetch(request) {
       try {
-        return await route(request);
+        return secureResponse(await route(request));
       } catch (error) {
-        if (error instanceof HttpError) return json({ error: error.message, code: error.code }, error.status);
+        if (error instanceof HttpError) return secureResponse(json({ error: error.message, code: error.code }, error.status));
         console.error('Calendar request failed:', error);
-        return json({ error: 'Internal server error.' }, 500);
+        return secureResponse(json({ error: 'Internal server error.' }, 500));
       }
     },
   });

@@ -5,7 +5,9 @@
   import { route } from '../../lib/router.svelte';
   import { isAdmin } from '../../lib/session.svelte';
 
-  const people = pagedList<any>((p) => p.name);
+  // Duplicate-name badges, global sorting, and merge choices require the whole
+  // matching set. Keep this explicit exception until the API supports those features.
+  const people = pagedList<any>((p) => p.name, { eager: true });
   const list = $derived(people.items);
   let groups = $state<PersonGroup[]>([]);
   let addGroup = $state('');
@@ -140,86 +142,90 @@
 <div class="card" style="margin-top:16px">
   {#if people.error}<div class="error">{people.error} <button class="small" onclick={() => people.load(path)}>Retry</button></div>{/if}
   <input placeholder="Search name, e-mail, Discord id or username" bind:value={q} />
-  <table style="margin-top:10px">
-    <thead><tr>
-      <th aria-sort={sortKey === 'name' ? (sortDir === 1 ? 'ascending' : 'descending') : 'none'}><button class="sort" class:on={sortKey === 'name'} onclick={() => sortBy('name')}>Name{arrow('name')}</button></th>
-      <th aria-sort={sortKey === 'discord' ? (sortDir === 1 ? 'ascending' : 'descending') : 'none'}><button class="sort" class:on={sortKey === 'discord'} onclick={() => sortBy('discord')}>Discord{arrow('discord')}</button></th>
-      <th aria-sort={sortKey === 'documents' ? (sortDir === 1 ? 'ascending' : 'descending') : 'none'}><button class="sort" class:on={sortKey === 'documents'} onclick={() => sortBy('documents')}>Documents{arrow('documents')}</button></th>
-      <th></th>
-    </tr></thead>
-    <tbody>
-      {#each sorted.slice((people.page - 1) * pageSize, people.page * pageSize) as p (p.id)}
-        <tr>
-          <td><b>{p.name}</b>
-            {#each p.groups as group}<span class="badge">{group.name}</span>{/each}
-            {#if isDup(p)}<span class="badge pending" title="Several people share this name - their zip code tells them apart on general links">same name{p.zip ? '' : ' · no zip!'}</span>{/if}
-            <div class="small muted">{[p.zip, p.email].filter(Boolean).join(' · ')}</div></td>
-          <td>{#each p.discord_accounts as d}<div><code>{d.discord_id}</code> <span class="small muted">{d.username ?? ''}</span></div>{:else}<span class="muted">—</span>{/each}</td>
-          <td><a href="/admin/submissions?person_id={p.id}&person_name={encodeURIComponent(p.name)}" aria-label="View {p.submission_count} documents for {p.name}">{p.submission_count}</a></td>
-          <td style="text-align:right"><button class="small" onclick={() => toggle(p)}>{openId === p.id ? 'Close' : 'Manage'}</button></td>
-        </tr>
-        {#if openId === p.id}
+  <!-- Keyboard focus lets users scroll wide tables with the arrow keys. -->
+  <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
+  <div class="table-scroll" role="region" aria-label="People table" tabindex="0">
+    <table style="margin-top:10px">
+      <thead><tr>
+        <th aria-sort={sortKey === 'name' ? (sortDir === 1 ? 'ascending' : 'descending') : 'none'}><button class="sort" class:on={sortKey === 'name'} onclick={() => sortBy('name')}>Name{arrow('name')}</button></th>
+        <th aria-sort={sortKey === 'discord' ? (sortDir === 1 ? 'ascending' : 'descending') : 'none'}><button class="sort" class:on={sortKey === 'discord'} onclick={() => sortBy('discord')}>Discord{arrow('discord')}</button></th>
+        <th aria-sort={sortKey === 'documents' ? (sortDir === 1 ? 'ascending' : 'descending') : 'none'}><button class="sort" class:on={sortKey === 'documents'} onclick={() => sortBy('documents')}>Documents{arrow('documents')}</button></th>
+        <th></th>
+      </tr></thead>
+      <tbody>
+        {#each sorted.slice((people.page - 1) * pageSize, people.page * pageSize) as p (p.id)}
           <tr>
-            <td colspan="4" style="background:var(--panel-2)">
-              <div class="grid2">
-                <div>
-                  <label for="group-{p.id}">Groups</label>
-                  {#each p.groups as group}
-                    <div class="row small">{group.name}
-                      <button class="small ghost" onclick={() => run(() => admin.del(`/groups/${group.id}/members/${p.id}`), 'Group removed')}>Remove</button>
-                    </div>
-                  {/each}
-                  <div class="row" style="margin-bottom:10px">
-                    <select id="group-{p.id}" bind:value={addGroup} style="flex:1;width:auto">
-                      <option value="">Choose group</option>
-                      {#each groups.filter((g) => !p.groups.some((member: PersonGroup) => member.id === g.id)) as g}<option value={g.id}>{g.name}</option>{/each}
-                    </select>
-                    <button class="small" disabled={!addGroup} onclick={() => run(async () => { await admin.put(`/groups/${addGroup}/members/${p.id}`, {}); addGroup = ''; }, 'Group assigned')}>Assign</button>
-                  </div>
-                  <label for="nm-{p.id}">Name (second factor for signing links)</label>
-                  <div class="row">
-                    <input id="nm-{p.id}" bind:value={p.name} style="flex:1;width:auto" />
-                    <input placeholder="Zip" bind:value={p.zip} style="width:90px" />
-                    <button class="small" onclick={() => run(() => admin.put(`/persons/${p.id}`, { name: p.name, email: p.email, zip: p.zip }), 'Saved')}>Save</button>
-                  </div>
-                  <label for="dc-{p.id}" style="margin-top:10px">Discord accounts</label>
-                  {#each p.discord_accounts as d}
-                    <div class="row small"><code>{d.discord_id}</code> {d.username ?? ''}
-                      <button class="small ghost" onclick={() => confirm('Unlink this Discord account?') && run(() => admin.del(`/discord/${d.discord_id}`))}>unlink</button>
-                    </div>
-                  {/each}
-                  <div class="row" style="margin-top:4px">
-                    <input id="dc-{p.id}" placeholder="Discord id" bind:value={addDiscord} style="flex:1;width:auto" />
-                    <button class="small" onclick={() => run(() => admin.post(`/persons/${p.id}/discord`, { discord_id: addDiscord }), 'Linked')}>Link</button>
-                  </div>
-                </div>
-                <div>
-                  <label for="tl-{p.id}">Create / get signing link</label>
-                  <div class="row">
-                    <select id="tl-{p.id}" bind:value={linkTemplate} style="flex:1;width:auto">
-                      <option value="">— template —</option>
-                      {#each templates as t}<option value={t.id}>{t.name}</option>{/each}
-                    </select>
-                    <button class="small" disabled={!linkTemplate} onclick={() => run(async () => { const s = await admin.post('/submissions', { template_id: linkTemplate, person_id: p.id }); createdLink = s.url; await copy(s.url); }, 'Link copied to clipboard')}>Get link</button>
-                  </div>
-                  {#if createdLink}<input readonly value={createdLink} style="margin-top:6px" />{/if}
-                  <label for="mg-{p.id}" style="margin-top:10px">Merge this person into…</label>
-                  <div class="row">
-                    <select id="mg-{p.id}" bind:value={mergeInto} style="flex:1;width:auto">
-                      <option value="">— person —</option>
-                      {#each list.filter((x) => x.id !== p.id) as o}<option value={o.id}>{o.name}</option>{/each}
-                    </select>
-                    <button class="small" disabled={!mergeInto} onclick={() => confirm(`Move all documents and accounts of ${p.name} to the selected person and delete ${p.name}?`) && run(() => admin.post('/persons/merge', { from: p.id, into: mergeInto }), 'Merged')}>Merge</button>
-                  </div>
-                  {#if isAdmin()}<button class="small danger" style="margin-top:14px" onclick={() => confirm(`Delete ${p.name} and ALL their documents?`) && run(() => admin.del(`/persons/${p.id}`), 'Deleted')}>Delete person</button>{/if}
-                </div>
-              </div>
-            </td>
+            <td><b>{p.name}</b>
+              {#each p.groups as group}<span class="badge">{group.name}</span>{/each}
+              {#if isDup(p)}<span class="badge pending" title="Several people share this name - their zip code tells them apart on general links">same name{p.zip ? '' : ' · no zip!'}</span>{/if}
+              <div class="small muted">{[p.zip, p.email].filter(Boolean).join(' · ')}</div></td>
+            <td>{#each p.discord_accounts as d}<div><code>{d.discord_id}</code> <span class="small muted">{d.username ?? ''}</span></div>{:else}<span class="muted">—</span>{/each}</td>
+            <td><a href="/admin/submissions?person_id={p.id}&person_name={encodeURIComponent(p.name)}" aria-label="View {p.submission_count} documents for {p.name}">{p.submission_count}</a></td>
+            <td style="text-align:right"><button class="small" onclick={() => toggle(p)}>{openId === p.id ? 'Close' : 'Manage'}</button></td>
           </tr>
-        {/if}
-      {/each}
-    </tbody>
-  </table>
+          {#if openId === p.id}
+            <tr>
+              <td colspan="4" style="background:var(--panel-2)">
+                <div class="grid2">
+                  <div>
+                    <label for="group-{p.id}">Groups</label>
+                    {#each p.groups as group}
+                      <div class="row small">{group.name}
+                        <button class="small ghost" onclick={() => run(() => admin.del(`/groups/${group.id}/members/${p.id}`), 'Group removed')}>Remove</button>
+                      </div>
+                    {/each}
+                    <div class="row" style="margin-bottom:10px">
+                      <select id="group-{p.id}" bind:value={addGroup} style="flex:1;width:auto">
+                        <option value="">Choose group</option>
+                        {#each groups.filter((g) => !p.groups.some((member: PersonGroup) => member.id === g.id)) as g}<option value={g.id}>{g.name}</option>{/each}
+                      </select>
+                      <button class="small" disabled={!addGroup} onclick={() => run(async () => { await admin.put(`/groups/${addGroup}/members/${p.id}`, {}); addGroup = ''; }, 'Group assigned')}>Assign</button>
+                    </div>
+                    <label for="nm-{p.id}">Name (second factor for signing links)</label>
+                    <div class="row">
+                      <input id="nm-{p.id}" bind:value={p.name} style="flex:1;width:auto" />
+                      <input placeholder="Zip" bind:value={p.zip} style="width:90px" />
+                      <button class="small" onclick={() => run(() => admin.put(`/persons/${p.id}`, { name: p.name, email: p.email, zip: p.zip }), 'Saved')}>Save</button>
+                    </div>
+                    <label for="dc-{p.id}" style="margin-top:10px">Discord accounts</label>
+                    {#each p.discord_accounts as d}
+                      <div class="row small"><code>{d.discord_id}</code> {d.username ?? ''}
+                        <button class="small ghost" onclick={() => confirm('Unlink this Discord account?') && run(() => admin.del(`/discord/${d.discord_id}`))}>unlink</button>
+                      </div>
+                    {/each}
+                    <div class="row" style="margin-top:4px">
+                      <input id="dc-{p.id}" placeholder="Discord id" bind:value={addDiscord} style="flex:1;width:auto" />
+                      <button class="small" onclick={() => run(() => admin.post(`/persons/${p.id}/discord`, { discord_id: addDiscord }), 'Linked')}>Link</button>
+                    </div>
+                  </div>
+                  <div>
+                    <label for="tl-{p.id}">Create / get signing link</label>
+                    <div class="row">
+                      <select id="tl-{p.id}" bind:value={linkTemplate} style="flex:1;width:auto">
+                        <option value="">— template —</option>
+                        {#each templates as t}<option value={t.id}>{t.name}</option>{/each}
+                      </select>
+                      <button class="small" disabled={!linkTemplate} onclick={() => run(async () => { const s = await admin.post('/submissions', { template_id: linkTemplate, person_id: p.id }); createdLink = s.url; await copy(s.url); }, 'Link copied to clipboard')}>Get link</button>
+                    </div>
+                    {#if createdLink}<input readonly value={createdLink} style="margin-top:6px" />{/if}
+                    <label for="mg-{p.id}" style="margin-top:10px">Merge this person into…</label>
+                    <div class="row">
+                      <select id="mg-{p.id}" bind:value={mergeInto} style="flex:1;width:auto">
+                        <option value="">— person —</option>
+                        {#each list.filter((x) => x.id !== p.id) as o}<option value={o.id}>{o.name}</option>{/each}
+                      </select>
+                      <button class="small" disabled={!mergeInto} onclick={() => confirm(`Move all documents and accounts of ${p.name} to the selected person and delete ${p.name}?`) && run(() => admin.post('/persons/merge', { from: p.id, into: mergeInto }), 'Merged')}>Merge</button>
+                    </div>
+                    {#if isAdmin()}<button class="small danger" style="margin-top:14px" onclick={() => confirm(`Delete ${p.name} and ALL their documents?`) && run(() => admin.del(`/persons/${p.id}`), 'Deleted')}>Delete person</button>{/if}
+                  </div>
+                </div>
+              </td>
+            </tr>
+          {/if}
+        {/each}
+      </tbody>
+    </table>
+  </div>
   {#if !list.length && !people.loading && !people.error}<p class="muted">No people found.</p>{/if}
   <ListPagination page={people.page} count={list.length} loading={people.loading} change={(p) => (people.page = p)} />
 </div>

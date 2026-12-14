@@ -4,16 +4,29 @@ services:
     # Set PDFSIGN_IMAGE and PDFSIGN_TAG to use a GitHub Container Registry release.
     image: ${PDFSIGN_IMAGE:-pdfsign}:${PDFSIGN_TAG:-latest}
     restart: unless-stopped
-    env_file: .env
+    # Compose reads .env for interpolation; only these variables reach this service.
     environment:
+      PUBLIC_URL: ${PUBLIC_URL:-http://localhost:8080}
+      OIDC_ISSUER: ${OIDC_ISSUER:-}
+      OIDC_CLIENT_ID: ${OIDC_CLIENT_ID:-}
+      OIDC_CLIENT_SECRET: ${OIDC_CLIENT_SECRET:-}
+      OIDC_SCOPES: ${OIDC_SCOPES:-openid profile email}
+      OIDC_ADMIN_GROUP: ${OIDC_ADMIN_GROUP:-pdfsign-admins}
+      OIDC_STAFF_GROUP: ${OIDC_STAFF_GROUP:-pdfsign-staff}
+      DATA_DIR: ${DATA_DIR:-/data}
+      EXPORT_DIR: ${EXPORT_DIR:-/export}
+      WEB_DIR: ${WEB_DIR:-/app/web}
+      BIND: ${BIND:-0.0.0.0:8080}
+      MAX_NAME_ATTEMPTS: ${MAX_NAME_ATTEMPTS:-10}
+      NO_AUDIT_PAGE: ${NO_AUDIT_PAGE:-false}
+      TRUSTED_PROXIES: ${TRUSTED_PROXIES:-}
+      DOCUSEAL_TRUSTED_ORIGINS: ${DOCUSEAL_TRUSTED_ORIGINS:-}
+      RUST_LOG: ${RUST_LOG:-info,sqlx=warn,tower_http=info}
       BACKUP_DIR: /backups
       TZ: ${TZ:-UTC}
+      EVENTS_ENABLED: ${EVENTS_ENABLED:-false}
       CALENDAR_URL: ${CALENDAR_URL:-http://calendar:3090}
-      CALENDAR_ADMIN_TOKEN: ""
-      CALENDAR_FEED_TOKEN: ""
-      CALENDAR_WEBHOOK_BEARER_TOKEN: ""
-      CALENDAR_WEBHOOK_SECRET: ""
-      CALENDAR_OIDC_CLIENT_SECRET: ""
+      CALENDAR_PDFSIGN_TOKEN: ${CALENDAR_PDFSIGN_TOKEN:-}
     # run as the host user so data/ and export/ are plain files you own
     user: "${PDFSIGN_UID:-1000}:${PDFSIGN_GID:-1000}"
     volumes:
@@ -29,15 +42,18 @@ services:
     build: ./bot
     image: ${PDFSIGN_BOT_IMAGE:-pdfsign-bot}:${PDFSIGN_TAG:-latest}
     restart: unless-stopped
-    env_file: .env
     environment:
+      DISCORD_TOKEN: ${DISCORD_TOKEN:-}
+      DISCORD_GUILD_ID: ${DISCORD_GUILD_ID:-}
       PDFSIGN_URL: http://pdfsign:8080
-      CALENDAR_ADMIN_TOKEN: ""
-      CALENDAR_FEED_TOKEN: ""
-      CALENDAR_PDFSIGN_TOKEN: ""
-      CALENDAR_WEBHOOK_BEARER_TOKEN: ""
-      CALENDAR_WEBHOOK_SECRET: ""
-      CALENDAR_OIDC_CLIENT_SECRET: ""
+      PDFSIGN_API_KEY: ${PDFSIGN_API_KEY:-}
+      EVENT_TEMPLATE: ${EVENT_TEMPLATE:-event-waiver}
+      EQUIPMENT_TEMPLATE: ${EQUIPMENT_TEMPLATE:-equipment}
+      ADMIN_ROLE_IDS: ${ADMIN_ROLE_IDS:-}
+      WATCH_SCHEDULED_EVENTS: ${WATCH_SCHEDULED_EVENTS:-true}
+      NOTIFY_CHANNEL_ID: ${NOTIFY_CHANNEL_ID:-}
+      EVENTS_ENABLED: ${EVENTS_ENABLED:-false}
+      CALENDAR_PUBLIC_URL: ${CALENDAR_PUBLIC_URL:-}
     depends_on:
       pdfsign:
         condition: service_healthy

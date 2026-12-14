@@ -263,6 +263,7 @@ async fn serve(state: AppState, bind: SocketAddr) -> Result<()> {
     }
     let app = app_router(state.clone());
     backup::spawn_scheduler(state.clone());
+    export_job::spawn_cleanup(state.clone()).await;
     activity::info(&state.pool, "server", None, format!("pdfsign {} started", version())).await;
     let listener = tokio::net::TcpListener::bind(bind).await?;
     tracing::info!("pdfsign {} listening on http://{bind} (public url {})", version(), state.cfg.public_url);

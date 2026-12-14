@@ -5,7 +5,7 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 CACHE="${PDFSIGN_CARGO_CACHE:-$HOME/.cache/pdfsign-cargo}"
 # renovate: datasource=docker depName=rust
-RUST_IMAGE="rust:1.100.0-slim-trixie"
+RUST_IMAGE="rust:1.100.1-slim-trixie"
 mkdir -p "$CACHE"
 exec docker run --rm -i \
   -u "$(id -u):$(id -g)" \

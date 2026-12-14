@@ -763,7 +763,8 @@ async fn export_job_download(_u: Staff, State(st): State<AppState>, Path(id): Pa
 async fn backup_overview(_u: AdminUser, State(st): State<AppState>) -> AppResult<Json<Value>> {
     let cfg = backup::load_config(&st).await?;
     let status = backup::load_status(&st).await?;
-    let files = backup::list_backups(std::path::Path::new(&cfg.dir));
+    let dir = std::path::PathBuf::from(&cfg.dir);
+    let files = st.blocking(move || backup::list_backups(&dir)).await?;
     Ok(Json(json!({
         "config": cfg, "status": status, "files": files,
         "default_dir": st.cfg.backup_dir, "timezone": chrono::Local::now().format("server time, UTC%:z").to_string(),

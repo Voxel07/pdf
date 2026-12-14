@@ -17,6 +17,14 @@
   import { theme, nextTheme } from '../../lib/theme.svelte';
 
   let error = $state('');
+  let navigation = $state<HTMLElement>();
+  $effect(() => {
+    route.path;
+    const selected = navigation?.querySelector<HTMLElement>('a.active');
+    if (navigation && selected && window.matchMedia('(max-width: 1350px)').matches) {
+      navigation.scrollLeft = selected.offsetLeft - navigation.clientWidth / 2 + selected.clientWidth / 2;
+    }
+  });
 
   admin
     .get('/me')
@@ -47,7 +55,7 @@
   <p class="muted" style="padding:40px">{error || 'Loading…'}</p>
 {:else}
   <div class="shell" class:wide={!!editorId}>
-    <nav>
+    <nav bind:this={navigation} aria-label="Admin navigation">
       <div class="logo" title="version {session.version}">✍️ pdfsign <span class="ver">{session.version}</span></div>
       {#each nav.filter((n) => n[2] !== 'admin' || isAdmin()) as [href, label]}
         <a {href} class:active={href === '/admin' ? sub === '/admin' : sub.startsWith(href)}>{label}</a>
@@ -101,5 +109,14 @@
   nav a.active { background: var(--accent-soft); color: var(--accent-text); }
   nav a.bell { display:inline-flex; align-items:center; padding:7px; }
   .content { max-width: 1150px; margin: 0 auto; padding: 22px 18px 60px; }
+  .shell { min-width: 0; }
+  .content { min-width: 0; }
   .wide .content { max-width: none; padding: 14px; }
+  @media (max-width: 1350px) {
+    nav { flex-wrap: nowrap; overflow-x: auto; padding: 4px 10px; scrollbar-width: thin; }
+    nav > :global(*) { flex-shrink: 0; white-space: nowrap; }
+    nav .spacer { display: none; }
+    .logo { margin-right: 8px; }
+  }
+  @media (max-width: 640px) { .content { padding: 16px 10px 40px; } .wide .content { padding: 10px; } }
 </style>

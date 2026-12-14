@@ -133,7 +133,7 @@ label.inline { display: inline-flex; align-items: center; gap: 6px; color: var(-
 .field { margin-bottom: 12px; }
 .row { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
 .row > .grow { flex: 1; }
-.grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+.grid2 { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 10px; }
 .spacer { flex: 1; }
 
 .card { background: var(--panel); border: 1px solid var(--border); border-radius: 10px; padding: 18px; box-shadow: var(--shadow); }
@@ -170,3 +170,28 @@ th button.sort.on { color: var(--accent-text); }
 .progress .bar.indeterminate { background-image: linear-gradient(90deg, transparent 0, rgba(255, 255, 255, 0.28) 50%, transparent 100%); background-size: 200% 100%; animation: progress-shine 1.2s linear infinite; }
 @keyframes progress-shine { from { background-position: 200% 0; } to { background-position: -200% 0; } }
 @media (prefers-reduced-motion: reduce) { .progress .bar { transition: none; } .progress .bar.indeterminate { animation: none; } }
+
+/* Let content shrink inside flex/grid layouts; wide records scroll within their region. */
+.card, .row > *, .grid2 > * { min-width: 0; }
+.card { overflow-wrap: anywhere; }
+input, select, textarea { min-width: 0; max-width: 100%; }
+pre { max-width: 100%; overflow-x: auto; }
+.table-scroll { max-width: 100%; overflow-x: auto; overscroll-behavior-x: contain; }
+.table-scroll > table { min-width: 600px; overflow-wrap: normal; }
+.table-scroll th, .table-scroll .badge { white-space: nowrap; }
+.table-scroll:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
+dialog.modal { border: 0; margin: auto; max-width: calc(100% - 24px); max-height: calc(100dvh - 24px); overflow: auto; }
+dialog.modal::backdrop { background: var(--backdrop); }
+:focus-visible { outline: 2px solid var(--accent-text); outline-offset: 2px; }
+@media (max-width: 640px) {
+  .grid2 { grid-template-columns: minmax(0, 1fr); }
+}
+@media (pointer: coarse), (max-width: 640px) {
+  button:not(.box), .btn, a:not(.box), summary { min-height: 44px; min-width: 44px; }
+  a:not(.btn) { display: inline-flex; align-items: center; }
+  button:not(.box), .btn { white-space: normal; }
+  th button.sort { display: inline-flex; align-items: center; min-height: 44px; }
+  input, select, textarea { font-size: 16px; }
+  input:not([type='checkbox']):not([type='radio']), select { min-height: 44px; }
+  label.inline { min-height: 44px; }
+}

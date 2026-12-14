@@ -4,6 +4,8 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createCalendarServer } from './index';
+import { createAuth } from './auth';
+import { openCalendar } from './events';
 
 // A minimal OpenID provider: /authorize is skipped by the test, which calls the callback itself.
 const grants = new Map<string, { nonce: string; challenge: string; user: Record<string, unknown> }>();
@@ -168,7 +170,7 @@ test('each user has their own calendars and the shared calendar follows the admi
   expect(crossSite.status).toBe(403);
 
   // Each calendar has its own feed, which stops working once the calendar is deleted.
-  const feedUrl = new URL(aliceSession.calendars[1].feed_url);
+  const feedUrl = new URL((await (await alice(`/calendars/${alicePersonal}/feed`, { method: 'POST' })).json()).feed_url);
   const feed = await fetch(at(feedUrl.pathname));
   expect(feed.status).toBe(200);
   expect(await feed.text()).toContain('SUMMARY:Holiday');
@@ -199,7 +201,7 @@ test('each user has their own calendars and the shared calendar follows the admi
   expect((await again('/session')).status).toBe(200);
 });
 
-test('shared editors manage additional calendars and signed-in readers can subscribe', async () => {
+test('shared editors manage additional calendars and signed-in readers can read feeds', async () => {
   const editor = await session({ sub: 'editor', name: 'Editor', groups: ['calendar-users', 'calendar-admins'] });
   const otherEditor = await session({ sub: 'other-editor', name: 'Other editor', groups: ['calendar-users', 'calendar-admins'] });
   const reader = await session({ sub: 'reader', name: 'Reader', groups: ['calendar-users'] });
@@ -212,7 +214,10 @@ test('shared editors manage additional calendars and signed-in readers can subsc
   expect(calendar).toMatchObject({ name: 'Operations', personal: false, writable: true });
   const path = '/calendars/' + calendar.id;
   const events = '/events?calendar=' + calendar.id;
-  const feed = at(new URL(calendar.feed_url).pathname);
+  const feed = at(new URL((await (await editor(path + '/feed', { method: 'POST' })).json()).feed_url).pathname);
+  expect((await reader(path + '/feed')).status).toBe(200);
+  expect((await reader(path + '/feed', { method: 'POST' })).status).toBe(403);
+  expect((await reader(path + '/feed', { method: 'DELETE' })).status).toBe(403);
 
   expect((await (await reader('/calendars')).json()).calendars).toContainEqual({ ...calendar, writable: false });
   expect((await reader(events, { method: 'POST', body: event('Denied') })).status).toBe(403);
@@ -253,6 +258,7 @@ test('calendar API tokens have one calendar of access and can be rotated or revo
   const generate = { method: 'POST' };
 
   expect((await editor(tokenPath, generate)).status).toBe(404);
+  expect((await editor(path + '/feed', generate)).status).toBe(404);
   expect((await owner('/calendars/shared/token', generate)).status).toBe(403);
   expect((await owner(tokenPath, { ...generate, headers: { 'Sec-Fetch-Site': 'cross-site' } })).status).toBe(403);
   const minted = await owner(tokenPath, generate);
@@ -268,6 +274,7 @@ test('calendar API tokens have one calendar of access and can be rotated or revo
   });
   expect((await scoped('/settings')).status).toBe(403);
   expect((await scoped(tokenPath, generate)).status).toBe(403);
+  expect((await scoped(path + '/feed', generate)).status).toBe(403);
   expect((await scoped(path, { method: 'DELETE' })).status).toBe(403);
   expect((await scoped('/events?calendar=shared')).status).toBe(403);
   const created = await scoped('/events', { method: 'POST', body: event('Private meeting') });
@@ -294,4 +301,67 @@ test('calendar API tokens have one calendar of access and can be rotated or revo
   expect((await owner(path, { method: 'DELETE' })).status).toBe(204);
   expect((await next('/events')).status).toBe(401);
   expect((await admin('/events/' + foreignId, { method: 'DELETE' })).status).toBe(204);
+});
+
+test('anonymous login requests consume no server-side capacity and cookies reject tampering and cross-browser state', async () => {
+  const { Database } = await import('bun:sqlite');
+  const { spyOn } = await import('bun:test');
+  const db = new Database(join(dir, 'calendar.sqlite'));
+  try {
+    // More than the previous global pending-login cap, without completing any callback.
+    for (let batch = 0; batch < 21; batch++) {
+      const replies = await Promise.all(Array.from({ length: 50 }, () => fetch(at('/auth/login'), { redirect: 'manual' })));
+      expect(replies.every((response) => response.status === 302)).toBe(true);
+    }
+    expect(db.query('SELECT count(*) AS n FROM oidc_logins').get()).toEqual({ n: 0 });
+    const alice = await session({ sub: 'after-flood', name: 'Still able to sign in', groups: ['calendar-users'] });
+    expect((await alice('/session')).status).toBe(200);
+
+    const first = await fetch(at('/auth/login'), { redirect: 'manual' });
+    const second = await fetch(at('/auth/login'), { redirect: 'manual' });
+    const firstState = new URL(first.headers.get('Location')!).searchParams.get('state')!;
+    const originalCookie = first.headers.get('Set-Cookie')!;
+    expect(originalCookie).toContain('Path=/auth; HttpOnly; SameSite=Lax; Max-Age=900');
+    const cookie = originalCookie.split(';')[0];
+    const value = cookie.slice(cookie.indexOf('=') + 1);
+    const [payload, signature] = value.split('.');
+    const login = JSON.parse(Buffer.from(payload, 'base64url').toString());
+    const tamperedPayload = Buffer.from(JSON.stringify({ ...login, expires: login.expires + 900_000 })).toString('base64url');
+    const tamperedValue = tamperedPayload + '.' + signature;
+    const tamperedState = createHash('sha256').update(tamperedValue).digest('hex');
+    const callback = (state: string, browserCookie: string) => fetch(at('/auth/callback?code=unused&state=' + state), {
+      redirect: 'manual', headers: { Cookie: browserCookie },
+    });
+    expect((await callback(firstState, second.headers.get('Set-Cookie')!.split(';')[0])).status).toBe(400);
+    expect((await callback(tamperedState, 'calendar_oidc_state=' + tamperedValue)).status).toBe(400);
+    const now = spyOn(Date, 'now').mockReturnValue(login.expires + 1);
+    try {
+      const expired = await callback(firstState, cookie);
+      expect(expired.status).toBe(400);
+      expect(expired.headers.get('Set-Cookie')).toContain('Max-Age=0');
+    } finally { now.mockRestore(); }
+  } finally { db.close(); }
+});
+
+
+test('HTTPS pending-login cookies are Secure and pending sign-ins expire on restart', async () => {
+  const store = openCalendar(':memory:', false);
+  try {
+    const config = {
+      issuer: `${provider.url.origin}/o/calendar/`, clientId: 'calendar-client',
+      clientSecret: 'client-secret', scopes: 'openid profile email',
+    };
+    const auth = createAuth(config, 'https://calendar.example', store);
+    const login = await auth.login();
+    const value = login.headers.get('Set-Cookie')!;
+    expect(value).toContain('; Secure');
+    expect(value).toContain('; HttpOnly; SameSite=Lax;');
+    const state = new URL(login.headers.get('Location')!).searchParams.get('state');
+    const restarted = createAuth(config, 'https://calendar.example', store);
+    const callback = await restarted.callback(new Request(`https://calendar.example/auth/callback?code=x&state=${state}`, {
+      headers: { Cookie: value.split(';')[0] },
+    }));
+    expect(callback.status).toBe(400);
+    expect(callback.headers.get('Set-Cookie')).toContain('Max-Age=0; Secure');
+  } finally { store.close(); }
 });

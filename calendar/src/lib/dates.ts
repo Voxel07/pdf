@@ -52,3 +52,20 @@ export function eventsOnDay(events: CalendarEvent[], day: string) {
       : event.starts_at < end && event.ends_at > start;
   }).sort((a, b) => Number(b.all_day) - Number(a.all_day) || a.starts_at.localeCompare(b.starts_at));
 }
+
+/** Group a bounded visible range once, walking only the days each event overlaps. */
+export function groupEventsByDay(events: CalendarEvent[], days: string[]) {
+  const groups = new Map<string, CalendarEvent[]>(days.map((day) => [day, []]));
+  if (!days.length) return groups;
+  const first = days[0];
+  const last = days[days.length - 1];
+  const sorted = [...events].sort((a, b) => Number(b.all_day) - Number(a.all_day) || a.starts_at.localeCompare(b.starts_at));
+  for (const event of sorted) {
+    const start = event.all_day ? event.starts_at : dateKey(new Date(event.starts_at));
+    const end = event.all_day ? moveDay(event.ends_at, -1) : dateKey(new Date(Date.parse(event.ends_at) - 1));
+    for (let day = start < first ? first : start; day <= last && day <= end; day = moveDay(day, 1)) {
+      groups.get(day)?.push(event);
+    }
+  }
+  return groups;
+}

@@ -33,6 +33,50 @@ pub enum AuditLine {
 const FONT_REGULAR: &[u8] = b"FSigR";
 const FONT_BOLD: &[u8] = b"FSigB";
 
+pub const MAX_PDF_BYTES: usize = 64 * 1024 * 1024;
+pub const MAX_PDF_PAGES: usize = 1000;
+const MAX_STREAM_BYTES: usize = 128 * 1024 * 1024;
+const MAX_DECODED_BYTES: usize = 512 * 1024 * 1024;
+
+/// Approximate heap footprint including object/container overhead, rather than serialized size.
+fn object_bytes(object: &Object) -> usize {
+    let payload = match object {
+        Object::Name(v) | Object::String(v, _) => v.len(),
+        Object::Array(v) => v.iter().map(object_bytes).sum(),
+        Object::Dictionary(d) => d.iter().map(|(k, v)| k.len() + 64 + object_bytes(v)).sum(),
+        Object::Stream(s) => s.content.len() + s.dict.iter().map(|(k, v)| k.len() + 64 + object_bytes(v)).sum::<usize>(),
+        _ => 0,
+    };
+    64 + payload
+}
+
+pub fn approximate_bytes(doc: &Document) -> usize {
+    doc.objects.values().map(|o| 64 + object_bytes(o)).sum::<usize>()
+        + doc.reference_table.entries.len() * 64
+}
+
+fn check_budget(doc: &Document, limit: usize) -> Result<()> {
+    anyhow::ensure!(approximate_bytes(doc) <= limit, "PDF parsed objects exceed memory budget");
+    let mut decoded = 0usize;
+    for object in doc.objects.values() {
+        if let Object::Stream(stream) = object {
+            let remaining = (limit - decoded).min(MAX_STREAM_BYTES);
+            let bytes = match stream.decompressed_content_with_limit(remaining) {
+                Ok(content) => content.len(),
+                // Terminal image filters are copied unchanged: this server never decodes
+                // their pixels. Count the encoded storage that lopdf actually retains.
+                Err(lopdf::Error::Unimplemented(_)) => stream.content.len(),
+                Err(e) => return Err(e).context("PDF stream exceeds decode budget or is invalid"),
+            };
+            decoded = decoded.checked_add(bytes).context("PDF decoded size overflow")?;
+            anyhow::ensure!(decoded <= limit, "PDF streams exceed aggregate decoded-byte budget");
+        }
+    }
+    Ok(())
+}
+
+/// Load already accepted/stored PDFs with the previous lopdf behavior. Tightening upload
+/// policy must never make historical signed documents impossible to download or export.
 pub fn load(bytes: &[u8]) -> Result<Document> {
     let mut doc = Document::load_mem(bytes).context("could not parse PDF")?;
     if doc.is_encrypted() {
@@ -41,8 +85,25 @@ pub fn load(bytes: &[u8]) -> Result<Document> {
     Ok(doc)
 }
 
+/// Admission policy for NEW PDFs only (uploads and imported documents). The loader's
+/// bound applies to object/xref streams; ordinary page/image streams stay encoded during
+/// loading, and are checked with a bounded decoder below. Stored PDFs use `load` instead.
+fn load_new(bytes: &[u8]) -> Result<Document> {
+    anyhow::ensure!(bytes.len() <= MAX_PDF_BYTES, "PDF exceeds 64 MiB");
+    let mut doc = Document::load_mem_with_options(bytes, lopdf::LoadOptions {
+        max_decompressed_size: Some(MAX_STREAM_BYTES), ..Default::default()
+    }).context("could not parse PDF")?;
+    if doc.is_encrypted() {
+        doc.decrypt("").map_err(|e| anyhow!("PDF is encrypted: {e}"))?;
+    }
+    anyhow::ensure!(doc.page_iter().take(MAX_PDF_PAGES + 1).count() <= MAX_PDF_PAGES, "PDF exceeds {MAX_PDF_PAGES} pages");
+    check_budget(&doc, MAX_DECODED_BYTES)?;
+    Ok(doc)
+}
+
+/// Validate a new PDF before persisting it and return its page count.
 pub fn page_count(bytes: &[u8]) -> Result<usize> {
-    Ok(load(bytes)?.get_pages().len())
+    Ok(load_new(bytes)?.get_pages().len())
 }
 
 /// Largest image (either side, in pixels) accepted from signers and imports.
@@ -187,7 +248,7 @@ impl PageGeometry {
             }
             let mut v = [0.0; 4];
             for (i, o) in arr.iter().enumerate() {
-                v[i] = doc.dereference(o).ok()?.1.as_float().ok()? as f64;
+                v[i] = doc.dereference(o).ok()?.1.as_float_f64().ok()?;
             }
             Some(v)
         };
@@ -527,7 +588,7 @@ fn append_audit_pages(
         let pid = doc.add_object(dictionary! {
             "Type" => "Page",
             "Parent" => root_pages,
-            "MediaBox" => vec![0.into(), 0.into(), Object::Real(w as f32), Object::Real(h as f32)],
+            "MediaBox" => vec![0.into(), 0.into(), Object::Real(w), Object::Real(h)],
             "Contents" => cid,
             "Resources" => resources.clone(),
         });
@@ -562,14 +623,16 @@ pub fn merge(inputs: &[Vec<u8>]) -> Result<(Vec<u8>, Vec<u32>)> {
     if inputs.len() == 1 {
         return Ok((inputs[0].clone(), vec![0]));
     }
+    anyhow::ensure!(inputs.iter().map(Vec::len).sum::<usize>() <= MAX_PDF_BYTES, "merged PDF inputs exceed 64 MiB");
     let mut max_id = 1;
     let mut page_order: Vec<ObjectId> = Vec::new();
     let mut pages_objects: BTreeMap<ObjectId, Object> = BTreeMap::new();
     let mut all_objects: BTreeMap<ObjectId, Object> = BTreeMap::new();
     let mut offsets = Vec::new();
+    let mut parsed_bytes = 0usize;
 
     for bytes in inputs {
-        let mut doc = load(bytes)?;
+        let mut doc = load_new(bytes)?;
         for page_id in doc.get_pages().into_values() {
             let mut page = doc.get_dictionary(page_id)?.clone();
             for key in [&b"MediaBox"[..], b"CropBox", b"Resources", b"Rotate"] {
@@ -579,8 +642,11 @@ pub fn merge(inputs: &[Vec<u8>]) -> Result<(Vec<u8>, Vec<u32>)> {
             }
             doc.objects.insert(page_id, Object::Dictionary(page));
         }
+        parsed_bytes = parsed_bytes.checked_add(approximate_bytes(&doc)).context("merged PDF memory size overflow")?;
+        anyhow::ensure!(parsed_bytes <= MAX_DECODED_BYTES, "merged PDF parsed objects exceed memory budget");
         doc.renumber_objects_with(max_id);
         max_id = doc.max_id + 1;
+        anyhow::ensure!(page_order.len() + doc.get_pages().len() <= MAX_PDF_PAGES, "merged PDF exceeds {MAX_PDF_PAGES} pages");
         offsets.push(page_order.len() as u32);
         for page_id in doc.get_pages().into_values() {
             page_order.push(page_id);
@@ -617,6 +683,7 @@ pub fn merge(inputs: &[Vec<u8>]) -> Result<(Vec<u8>, Vec<u32>)> {
     let catalog = out.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages_id });
     out.trailer.set("Root", catalog);
     out.renumber_objects();
+    check_budget(&out, MAX_DECODED_BYTES)?;
     Ok((save(&mut out)?, offsets))
 }
 
@@ -647,6 +714,58 @@ pub(crate) mod tests {
             x: 0.1, y: 0.1, w: 0.4, h: 0.05, options: vec![], font_size: None, format: None,
             autofill: None, min: None, max: None, placeholder: None, source_ref: None,
         }
+    }
+
+    pub(crate) fn many_page_pdf(count: usize) -> Vec<u8> {
+        let mut doc = load(&blank_pdf()).unwrap();
+        let page_id = doc.get_pages()[&1];
+        let page = doc.get_dictionary(page_id).unwrap().clone();
+        let parent = page.get(b"Parent").unwrap().as_reference().unwrap();
+        let pages: Vec<_> = (0..count).map(|_| Object::Reference(doc.add_object(page.clone()))).collect();
+        doc.get_dictionary_mut(parent).unwrap().set("Kids", pages);
+        doc.get_dictionary_mut(parent).unwrap().set("Count", count as i64);
+        save(&mut doc).unwrap()
+    }
+
+    #[test]
+    fn scanned_page_with_twenty_mib_flate_image_is_accepted() {
+        let mut doc = load(&blank_pdf()).unwrap();
+        let mut image = Stream::new(dictionary! {
+            "Type" => "XObject", "Subtype" => "Image", "Width" => 2560,
+            "Height" => 2731, "ColorSpace" => "DeviceRGB", "BitsPerComponent" => 8,
+        }, vec![255; 2560 * 2731 * 3]);
+        image.compress().unwrap();
+        let image_id = doc.add_object(image);
+        let content = doc.add_object(Stream::new(Dictionary::new(), b"q 595 0 0 842 0 0 cm /Scan Do Q".to_vec()));
+        let page = doc.get_pages()[&1];
+        let page = doc.get_dictionary_mut(page).unwrap();
+        page.set("Contents", content);
+        page.set("Resources", dictionary! { "XObject" => dictionary! { "Scan" => image_id } });
+        let bytes = save(&mut doc).unwrap();
+        assert!(bytes.len() < 1024 * 1024, "Flate scan should compress well");
+        assert_eq!(page_count(&bytes).unwrap(), 1);
+    }
+
+    #[test]
+    fn aggregate_streams_and_page_counts_are_bounded() {
+        let mut doc = load(&blank_pdf()).unwrap();
+        for _ in 0..2 {
+            let mut stream = Stream::new(Dictionary::new(), vec![b' '; 3000]);
+            stream.compress().unwrap();
+            doc.add_object(stream);
+        }
+        assert!(approximate_bytes(&doc) < 5000);
+        assert!(check_budget(&doc, 5000).is_err());
+        let (&page, _) = doc.get_pages().iter().next().unwrap();
+        let page_id = doc.get_pages()[&page];
+        let parent = doc.get_dictionary(page_id).unwrap().get(b"Parent").unwrap().as_reference().unwrap();
+        let page = doc.get_dictionary(page_id).unwrap().clone();
+        let pages: Vec<_> = (0..=MAX_PDF_PAGES).map(|_| Object::Reference(doc.add_object(page.clone()))).collect();
+        doc.get_dictionary_mut(parent).unwrap().set("Kids", pages);
+        doc.get_dictionary_mut(parent).unwrap().set("Count", (MAX_PDF_PAGES + 1) as i64);
+        let bytes = save(&mut doc).unwrap();
+        assert!(load_new(&bytes).unwrap_err().to_string().contains("pages"));
+        assert_eq!(load(&bytes).unwrap().get_pages().len(), MAX_PDF_PAGES + 1);
     }
 
     #[test]

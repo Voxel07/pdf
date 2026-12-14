@@ -118,14 +118,18 @@
       <button class="small" onclick={() => (picked = Object.fromEntries(templates!.map((t) => [t.id, true])))}>All</button>
       <button class="small" onclick={() => (picked = {})}>None</button>
     </div>
-    <table>
-      <thead><tr><th></th><th>Name</th><th>Folder</th><th>Fields</th><th>Documents</th></tr></thead>
-      <tbody>
-        {#each templates as t (t.id)}
-          <tr><td><input type="checkbox" bind:checked={picked[t.id]} /></td><td>{t.name}</td><td class="muted">{t.folder ?? ''}</td><td>{t.fields}</td><td>{t.documents}</td></tr>
-        {/each}
-      </tbody>
-    </table>
+    <!-- Keyboard focus lets users scroll wide tables with the arrow keys. -->
+    <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
+    <div class="table-scroll" role="region" aria-label="Import results table" tabindex="0">
+      <table>
+        <thead><tr><th></th><th>Name</th><th>Folder</th><th>Fields</th><th>Documents</th></tr></thead>
+        <tbody>
+          {#each templates as t (t.id)}
+            <tr><td><input type="checkbox" bind:checked={picked[t.id]} /></td><td>{t.name}</td><td class="muted">{t.folder ?? ''}</td><td>{t.fields}</td><td>{t.documents}</td></tr>
+          {/each}
+        </tbody>
+      </table>
+    </div>
     <div class="row" style="margin-top:12px">
       <label class="inline"><input type="checkbox" bind:checked={includeSubmissions} /> import completed submissions</label>
       <label class="inline"><input type="checkbox" bind:checked={saveOriginals} /> also save DocuSeal's original signed PDFs to the export folder</label>

@@ -1,20 +1,40 @@
 <script lang="ts">
   import { route } from './lib/router.svelte';
-  import Sign from './routes/Sign.svelte';
-  import AdminApp from './routes/admin/AdminApp.svelte';
-  import PublicLink from './routes/PublicLink.svelte';
 
   // a personal link token, or the `qr-` handle of a session opened through a general link
   const signToken = $derived(/^\/s\/((?:qr-)?[A-Za-z0-9]+)\/?$/.exec(route.path)?.[1]);
   const linkToken = $derived(/^\/p\/([A-Za-z0-9]+)\/?$/.exec(route.path)?.[1]);
+  // Derived promises remain stable while navigating within the same route family.
+  const signRoute = $derived(signToken ? import('./routes/Sign.svelte') : null);
+  const publicRoute = $derived(linkToken ? import('./routes/PublicLink.svelte') : null);
+  const inAdmin = $derived(route.path.startsWith('/admin'));
+  const adminRoute = $derived(inAdmin ? import('./routes/admin/AdminApp.svelte') : null);
 </script>
 
 {#if signToken}
-  {#key signToken}<Sign token={signToken} />{/key}
+  {#await signRoute}
+    <p class="muted" style="padding:40px">Loading…</p>
+  {:then module}
+    {#if module}{#key signToken}<module.default token={signToken} />{/key}{/if}
+  {:catch}
+    <p class="error" role="alert">The signing page could not be loaded. Please reload.</p>
+  {/await}
 {:else if linkToken}
-  {#key linkToken}<PublicLink token={linkToken} />{/key}
+  {#await publicRoute}
+    <p class="muted" style="padding:40px">Loading…</p>
+  {:then module}
+    {#if module}{#key linkToken}<module.default token={linkToken} />{/key}{/if}
+  {:catch}
+    <p class="error" role="alert">The name page could not be loaded. Please reload.</p>
+  {/await}
 {:else if route.path.startsWith('/admin')}
-  <AdminApp />
+  {#await adminRoute}
+    <p class="muted" style="padding:40px">Loading…</p>
+  {:then module}
+    {#if module}<module.default />{/if}
+  {:catch}
+    <p class="error" role="alert">The admin page could not be loaded. Please reload.</p>
+  {/await}
 {:else}
   <div style="max-width:560px;margin:80px auto;padding:0 16px">
     <div class="card">

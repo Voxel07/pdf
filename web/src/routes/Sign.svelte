@@ -1,6 +1,7 @@
 <script lang="ts">
+  import { onDestroy, tick } from 'svelte';
   import { request, ApiError, downloadBlob, type Field, type Section, fmtDate, fmtDateTime } from '../lib/api';
-  import { loadPdf, type PdfDoc } from '../lib/pdf';
+  import { openPdf, type PdfDoc } from '../lib/pdf';
   import PdfPreview from '../lib/PdfPreview.svelte';
   import PdfViewer from '../lib/PdfViewer.svelte';
   import SignaturePad from '../lib/SignaturePad.svelte';
@@ -31,6 +32,15 @@
   let session = $state(sessionStorage.getItem(`pdfsign_session_${location.pathname.split('/')[2]}`) ?? '');
   let form = $state<FormData | null>(null);
   let doc = $state<PdfDoc | null>(null);
+  let pdfTask: Awaited<ReturnType<typeof openPdf>> | null = null;
+  const pdfAbort = new AbortController();
+  let closed = false;
+  onDestroy(() => {
+    closed = true;
+    pdfAbort.abort();
+    if (originalUrl) URL.revokeObjectURL(originalUrl);
+    void pdfTask?.destroy().catch(() => {});
+  });
   let input = $state<Record<string, string>>({});
   let active = $state<Record<number, boolean>>({});
   let showOptional = $state(3);
@@ -39,7 +49,15 @@
   let submitError = $state('');
   let justSubmitted = $state(false);
 
-  const today = new Date().toISOString().slice(0, 10);
+  function localToday() {
+    const now = new Date();
+    return `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
+  }
+  let formPanel = $state<HTMLElement>();
+  let confirmation = $state<HTMLDivElement>();
+  let submitCard = $state<HTMLDivElement>();
+  let originalUrl = $state('');
+  let openingOriginal = $state(false);
   // set when the document was opened through a general (QR) link
   const returnTo = sessionStorage.getItem(`pdfsign_return_${location.pathname.split('/')[2]}`);
 
@@ -97,6 +115,7 @@
   }
 
   async function loadForm(f: FormData) {
+    if (closed) return;
     form = f;
     const open = editableSections(f);
     const act: Record<number, boolean> = {};
@@ -108,7 +127,16 @@
     active = act;
     const editable = f.template.fields.filter((field) => !f.values[field.id] && open.some((s) => s.id === field.section));
     input = signerPrefill(editable, f.person_name, sessionStorage.getItem(`pdfsign_zip_${token}`) ?? '');
-    if (!doc) doc = await loadPdf(`${base}/template.pdf`, { 'x-session': session });
+    if (!doc) {
+      const task = await openPdf(`${base}/template.pdf`, { 'x-session': session }, pdfAbort.signal);
+      if (closed) { await task.destroy(); return; }
+      void pdfTask?.destroy().catch(() => {});
+      pdfTask = task;
+      const loaded = await task.promise;
+      if (closed || pdfTask !== task) return;
+      doc = loaded;
+    }
+    if (closed) return;
     phase = 'form';
   }
 
@@ -124,7 +152,7 @@
 
   function autofillPreview(f: Field) {
     if (f.autofill === 'person_name') return form?.person_name ?? '';
-    if (f.autofill === 'today') return fmtDate(today);
+    if (f.autofill === 'today') return fmtDate(localToday());
     if (f.autofill === 'discord_id') return 'Discord ID';
     return '';
   }
@@ -158,6 +186,19 @@
     return out;
   }
 
+  const requiredFields = $derived((form?.template.fields ?? []).filter((f) => isEditable(f) && f.required));
+  const requiredComplete = $derived(requiredFields.filter((f) => !!input[f.id]?.trim()).length);
+
+  function jumpToForm() {
+    const missing = missingRequired()[0];
+    if (missing) focusField(missing);
+    else {
+      const target = activeCount ? submitCard : formPanel;
+      target?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      (target?.querySelector('button, input, select') as HTMLElement | null)?.focus({ preventScroll: true });
+    }
+  }
+
   const activeCount = $derived(openSections.filter((s) => active[s.id]).length);
 
   async function submit() {
@@ -183,7 +224,9 @@
       const f = await request('POST', `${base}/submit`, { values }, { 'x-session': session });
       await loadForm(f);
       justSubmitted = true;
-      window.scrollTo({ top: 0, behavior: 'smooth' });
+      await tick();
+      confirmation?.focus({ preventScroll: true });
+      confirmation?.scrollIntoView({ behavior: 'smooth', block: 'center' });
     } catch (e) {
       if (e instanceof ApiError && e.status === 401) {
         sessionStorage.removeItem(sessionKey);
@@ -220,12 +263,34 @@
     }
   }
 
+  async function prepareOriginal() {
+    const tab = window.open('', '_blank');
+    if (tab) tab.opener = null;
+    openingOriginal = true;
+    error = '';
+    try {
+      const res = await fetch(`${base}/template.pdf`, { headers: { 'x-session': session } });
+      if (!res.ok) throw new Error(res.status === 401 ? 'Your session expired. Please enter your name again.' : `Could not open PDF (${res.status})`);
+      originalUrl = URL.createObjectURL(await res.blob());
+      await tick();
+      document.getElementById('original-pdf')?.focus();
+      if (tab) tab.location.href = originalUrl;
+    } catch (e) {
+      tab?.close();
+      error = e instanceof Error ? e.message : String(e);
+    } finally { openingOriginal = false; }
+  }
+
   let previewing = $state(false);
 </script>
 
 <div class="sign-page">
   <header>
     <div class="brand">✍️ {templateName || 'Document'}</div>
+    {#if phase === 'form'}
+      {#if originalUrl}<a id="original-pdf" class="btn small" href={originalUrl} target="_blank" rel="noopener" data-external>Open original PDF</a>
+      {:else}<button class="small" onclick={prepareOriginal} disabled={openingOriginal}>{openingOriginal ? 'Opening PDF…' : 'Open original PDF'}</button>{/if}
+    {/if}
   </header>
 
   {#if phase === 'loading'}
@@ -284,7 +349,7 @@
         </PdfViewer>
       </main>
 
-      <aside>
+      <aside bind:this={formPanel} aria-label="Signing form">
         <div class="card">
           <h2>{form.template.name}</h2>
           {#if form.template.description}<p class="muted">{form.template.description}</p>{/if}
@@ -294,7 +359,7 @@
             {#if form.valid_until}<span class="muted">· valid until {fmtDate(form.valid_until)}</span>{/if}
           </div>
           {#if justSubmitted}
-            <div class="success">Thank you, {form.person_name}! Your entries were saved.</div>
+            <div class="success" role="status" tabindex="-1" bind:this={confirmation}>Thank you, {form.person_name}! Your entries were saved.</div>
           {/if}
           {#if returnTo && form.status !== 'pending'}
             <button class="primary" style="width:100%;margin-top:8px" onclick={nextPerson}>Done — next person</button>
@@ -338,12 +403,12 @@
                         <div class="auto-val">{autofillPreview(f)} <span class="muted small">(filled automatically)</span></div>
                       {:else if f.type === 'signature'}
                         {#if input[f.id]}
-                          <div class="sig-preview"><img src={input[f.id]} alt="signature" /><button class="small" onclick={() => (padFor = f)}>Redo</button><button class="small ghost" onclick={() => delete input[f.id]}>Remove</button></div>
+                          <div class="sig-preview"><img src={input[f.id]} alt="signature" /><button class="small" id="in-{f.id}" onclick={() => (padFor = f)}>Redo</button><button class="small ghost" onclick={() => delete input[f.id]}>Remove</button></div>
                         {:else}
                           <button id="in-{f.id}" class="sign-btn" onclick={() => (padFor = f)}>✍ Click to sign</button>
                         {/if}
                       {:else if f.type === 'date'}
-                        <div class="row"><input id="in-{f.id}" class="grow" type="date" bind:value={input[f.id]} style="flex:1;width:auto" /><button class="small" onclick={() => (input[f.id] = today)}>Today</button></div>
+                        <div class="row"><input id="in-{f.id}" class="grow" type="date" bind:value={input[f.id]} style="flex:1;width:auto" /><button class="small" onclick={() => (input[f.id] = localToday())}>Today</button></div>
                       {:else if f.type === 'number'}
                         <input id="in-{f.id}" type="number" step="any" min={f.min} max={f.max} placeholder={f.placeholder} value={input[f.id] ?? ''} oninput={(e) => (input[f.id] = e.currentTarget.value)} />
                       {:else if f.type === 'select'}
@@ -363,7 +428,7 @@
           {#if openOptional.length > visibleOptional.length}
             <button class="ghost" onclick={() => (showOptional += 3)}>+ Show more sections ({openOptional.length - visibleOptional.length} left)</button>
           {/if}
-          <div class="card submit-card">
+          <div class="card submit-card" bind:this={submitCard}>
             {#if submitError}<div class="error">{submitError}</div>{/if}
             <p class="small muted">By submitting, you confirm the entries above and agree that your hand-drawn signature is legally binding. Submitted sections cannot be changed afterwards.</p>
             <button class="primary" style="width:100%" onclick={submit} disabled={submitting || activeCount === 0}>
@@ -375,6 +440,17 @@
         {/if}
       </aside>
     </div>
+    {#if error}<div class="error" role="alert">{error}</div>{/if}
+    {#if openSections.length && !justSubmitted}
+      <div class="mobile-action">
+        <span class="small muted" aria-live="polite">{requiredComplete} of {requiredFields.length} required fields complete</span>
+        <button class="primary" onclick={jumpToForm}>Fill in &amp; sign ↓</button>
+      </div>
+    {:else}
+      <div class="mobile-action">
+        <button onclick={() => { formPanel?.scrollIntoView({ behavior: 'smooth', block: 'start' }); confirmation?.focus({ preventScroll: true }); }}>View {justSubmitted ? 'confirmation' : 'document status'} ↓</button>
+      </div>
+    {/if}
   {/if}
 </div>
 
@@ -382,9 +458,12 @@
   <SignaturePad
     title={padFor.name}
     oncancel={() => (padFor = null)}
-    onsave={(d) => {
-      input[padFor!.id] = d;
+    onsave={async (d) => {
+      const fieldId = padFor!.id;
+      input[fieldId] = d;
       padFor = null;
+      await tick();
+      document.getElementById(`in-${fieldId}`)?.focus({ preventScroll: true });
     }}
   />
 {/if}
@@ -396,13 +475,16 @@
 
 <style>
   .sign-page { min-height: 100vh; }
-  header { background: var(--panel); border-bottom: 1px solid var(--border); padding: 12px 20px; }
+  header { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; justify-content: space-between; background: var(--panel); border-bottom: 1px solid var(--border); padding: 12px 20px; }
   .brand { font-weight: 600; }
   .center { display: flex; justify-content: center; padding: 60px 16px; }
   .narrow { width: min(440px, 100%); }
   .layout { display: grid; grid-template-columns: minmax(0, 1fr) 380px; gap: 20px; padding: 20px; max-width: 1400px; margin: 0 auto; align-items: start; }
   aside { position: sticky; top: 16px; max-height: calc(100vh - 32px); overflow: auto; padding-bottom: 8px; }
+  .mobile-action { display: none; }
   @media (max-width: 900px) {
+    .sign-page { padding-bottom: calc(108px + env(safe-area-inset-bottom)); }
+    .mobile-action { position: fixed; bottom: 0; left: 0; right: 0; z-index: 30; display: flex; flex-direction: column; gap: 6px; padding: 10px 16px calc(10px + env(safe-area-inset-bottom)); background: var(--panel); border-top: 1px solid var(--border); box-shadow: var(--shadow); }
     .layout { grid-template-columns: 1fr; padding: 10px; }
     aside { position: static; max-height: none; }
   }
@@ -425,8 +507,9 @@
   .fields { margin-top: 12px; }
   .req { color: var(--warn); }
   .sign-btn { width: 100%; height: 64px; border-style: dashed; color: var(--accent-text); }
-  .sig-preview { display: flex; align-items: center; gap: 8px; border: 1px solid var(--border); border-radius: var(--radius); padding: 6px; }
-  .sig-preview img { height: 48px; flex: 1; object-fit: contain; object-position: left; }
+  .sig-preview { display: flex; flex-wrap: wrap; min-width: 0; align-items: center; gap: 8px; border: 1px solid var(--border); border-radius: var(--radius); padding: 6px; }
+  .sig-preview img { height: 48px; max-width: 100%; min-width: 0; flex: 1 1 100%; object-fit: contain; object-position: left; }
   .auto-val { padding: 6px 0; }
   .submit-card { position: sticky; bottom: 0; }
+  @media (max-width: 900px) { .submit-card { position: static; } }
 </style>

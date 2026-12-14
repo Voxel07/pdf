@@ -7,6 +7,57 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.0.8] - 2026-12-14
+
+### Upgrading
+
+- Personal and additional calendar feed links change. Subscribers regenerate them from **Subscribe**. The default shared feed URL stays the same.
+- Keep the current `CALENDAR_OIDC_ISSUER` configured on the first start after upgrading. Existing calendar users, sessions, and personal calendars are assigned to that issuer.
+- `docker-compose.yml` now passes each service only the variables it reads instead of the whole `.env`. Existing `.env` files keep working. Recreate the pdfsign and bot containers, and add any custom variables to the relevant service's `environment:` list.
+- Templates with signed documents no longer accept changes to existing fields or sections. Use **Duplicate template** to redesign one. New fields can still be added in new sections.
+- Template validity must be between 1 and 36500 days, or empty for no expiry.
+- Rebuild the app, bot, and calendar images. Custom frontend deployments must ship the generated `dist/pdfjs/` directory.
+
+### Security
+
+- Reject structural edits to templates that have signed documents, so downloads and exports of signed records keep the layout they were signed with.
+- Reject malformed DocuSeal completion timestamps and restrict export and import file names to a single path component.
+- Limit page count, size, and decoded size of newly uploaded or imported PDFs. Stored templates load as before.
+- Limit entry count and extracted size when restoring backups.
+- Install the latest Debian security updates (glibc, OpenSSL, zlib, zstd, shadow) in the app, bot, and calendar images at build time, and rebuild those layers on every release instead of reusing cached packages.
+- Create export staging directories and archives with owner-only permissions.
+- Send `Cache-Control: no-store` and `Vary: X-Session` on API responses.
+- Give each personal and additional calendar feed its own random, rotatable secret instead of one derived from the shared feed token.
+- Keep pending calendar sign-ins in a signed browser cookie, so anonymous requests cannot exhaust sign-in capacity.
+- Bind calendar users, sessions, and personal calendars to the OIDC issuer.
+- Send CSP, frame, MIME, and referrer headers from the calendar.
+- Pass each Compose service only the environment variables it needs.
+- Apply the Discord guild restriction to scheduled events and interactions, disable mentions by default, and add per-user cooldowns, an API concurrency limit, and request timeouts to the bot.
+
+### Fixed
+
+- Large `validity_days` values no longer crash document listings and downloads.
+- Simultaneous QR identifications for the same new person no longer create duplicate people.
+- DocuSeal imports with missing signature images fail and can be retried instead of importing incomplete documents. Imported templates are validated like edited ones.
+- The export limit holds under concurrent requests, and abandoned export archives expire without further API calls.
+- Discord document summaries split below the message limit and include a button for every document.
+- PDFs that need CMaps, standard fonts, or JPEG 2000 decoding render completely.
+- Signature drawings survive rotation and resizing, and **Apply** stays disabled while the pad is empty.
+- **Today** fills the local date instead of the UTC date.
+- Failed calendar loads show an unavailable state with **Retry** instead of an empty agenda.
+- Permanently failed calendar webhook deliveries expire after 30 days.
+
+### Changed
+
+- Phones show a **Fill in & sign** bar with required-field progress, scroll to the confirmation after submitting, and offer **Open original PDF**.
+- Signing, admin, and calendar pages use 44px touch targets and 16px form text on phones. Admin forms stack and tables scroll inside their cards on narrow screens. The admin navigation scrolls horizontally on phones.
+- Signature, PDF preview, and QR dialogs are native modal dialogs with Escape and focus restoration. Template and document lists use keyboard-accessible links.
+- Calendar day cells open their agenda on phones, weekday headers follow the browser locale, and the layout respects safe-area insets.
+- PDF pages render near the viewport and release distant canvases. Public pages load the admin app and PDF.js only when needed. Signature undo stores strokes instead of canvas snapshots. The Documents list loads further pages on demand.
+- Signing no longer loads stored signature images for completion checks. Import image processing and backup listing run off the request workers. Added lookup indexes for imports and template counts.
+- The calendar loads events for the visible range, answers unchanged feeds with `304 Not Modified`, and takes snapshots in a separate process.
+- Updated Rust to 1.100.1, BuildKit to 0.35.2, lopdf to 0.48, Svelte to 5.60, Vite to 8.4, and locked transitive dependencies. TypeScript stays on 6.0.3 in web and calendar for svelte-check compatibility.
+
 ## [0.0.7]
 
 ### Added
@@ -199,7 +250,10 @@ These actions require the admin role.
 - authentik (OIDC) login with admin and staff roles, and a bot API with API tokens.
 - Discord bot.
 
-[0.0.6]: https://github.com/Voxel07/pdf/compare/0.0.5...HEAD
+[Unreleased]: https://github.com/Voxel07/pdf/compare/0.0.8...HEAD
+[0.0.8]: https://github.com/Voxel07/pdf/compare/0.0.7...0.0.8
+[0.0.7]: https://github.com/Voxel07/pdf/compare/0.0.6...0.0.7
+[0.0.6]: https://github.com/Voxel07/pdf/compare/0.0.5...0.0.6
 [0.0.5]: https://github.com/Voxel07/pdf/compare/0.0.4...0.0.5
 [0.0.4]: https://github.com/Voxel07/pdf/compare/0.0.3...0.0.4
 [0.0.3]: https://github.com/Voxel07/pdf/compare/0.0.2...0.0.3

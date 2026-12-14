@@ -7,7 +7,7 @@ COPY web/ ./
 RUN bun run build
 
 # --- backend --------------------------------------------------------------------------
-FROM rust:1.100.0-slim-trixie AS server
+FROM rust:1.100.1-slim-trixie AS server
 WORKDIR /src
 COPY server/Cargo.toml server/Cargo.lock ./
 # Cache dependencies by building them against a placeholder main.rs. The placeholder uses none
@@ -21,13 +21,13 @@ COPY server/src ./src
 RUN touch src/main.rs && cargo build --release --locked
 
 # --- runtime --------------------------------------------------------------------------
-FROM debian:13.8-slim
+FROM debian:13.8-slim AS runtime
 ARG VERSION=dev
 LABEL org.opencontainers.image.title="pdfsign" org.opencontainers.image.version="${VERSION}"
-RUN apt-get update && apt-get install -y --no-install-recommends \
-      ca-certificates tzdata \
-      libzstd1=1.5.7+dfsg-1+deb13u1 \
-      zlib1g=1:1.3.dfsg+really1.3.1-1+deb13u1 \
+# Apply Debian security updates published after the base image. CI rebuilds this stage uncached.
+RUN apt-get update \
+ && DEBIAN_FRONTEND=noninteractive apt-get upgrade -y --no-install-recommends \
+ && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends ca-certificates tzdata \
  && rm -rf /var/lib/apt/lists/* \
  && install -d -m 0700 -o 10001 -g 10001 /data /export /backups
 COPY --from=server /src/target/release/pdfsign /usr/local/bin/pdfsign

@@ -88,21 +88,25 @@
   {#if list.length === 0}
     <p class="muted">No templates yet.</p>
   {:else}
-    <table>
-      <thead><tr><th>Name</th><th>Slug (API)</th><th>Fields</th><th>Sections</th><th>Valid for</th><th>Documents</th><th>Updated</th></tr></thead>
-      <tbody>
-        {#each list as t (t.id)}
-          <tr class="clickable" onclick={() => navigate(`/admin/templates/${t.id}`)}>
-            <td><b>{t.name}</b> {#if t.category === 'handout'}<span class="badge accent">Hand-out log</span>{/if} {#if t.archived}<span class="badge">archived</span>{/if} {#if t.source}<span class="badge accent">imported</span>{/if}</td>
-            <td><code>{t.slug}</code></td>
-            <td>{t.fields.length}</td>
-            <td>{t.sections.length}</td>
-            <td>{t.validity_days ? `${t.validity_days} days` : 'forever'}</td>
-            <td><a href="/admin/submissions?template_id={t.id}" onclick={(e) => e.stopPropagation()}>{t.submission_count ?? 0}</a></td>
-            <td class="muted">{fmtDate(t.updated_at)}</td>
-          </tr>
-        {/each}
-      </tbody>
-    </table>
+    <!-- Keyboard focus lets users scroll wide tables with the arrow keys. -->
+    <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
+    <div class="table-scroll" role="region" aria-label="Templates table" tabindex="0">
+      <table>
+        <thead><tr><th>Name</th><th>Slug (API)</th><th>Fields</th><th>Sections</th><th>Valid for</th><th>Documents</th><th>Updated</th></tr></thead>
+        <tbody>
+          {#each list as t (t.id)}
+            <tr>
+              <td><a href="/admin/templates/{t.id}"><b>{t.name}</b></a> {#if t.category === 'handout'}<span class="badge accent">Hand-out log</span>{/if} {#if t.archived}<span class="badge">archived</span>{/if} {#if t.source}<span class="badge accent">imported</span>{/if}</td>
+              <td><code>{t.slug}</code></td>
+              <td>{t.fields.length}</td>
+              <td>{t.sections.length}</td>
+              <td>{t.validity_days ? `${t.validity_days} days` : 'forever'}</td>
+              <td><a href="/admin/submissions?template_id={t.id}">{t.submission_count ?? 0}</a></td>
+              <td class="muted">{fmtDate(t.updated_at)}</td>
+            </tr>
+          {/each}
+        </tbody>
+      </table>
+    </div>
   {/if}
 </div>

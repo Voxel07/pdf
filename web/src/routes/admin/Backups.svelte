@@ -117,22 +117,26 @@
 
   <div class="card">
     <h2>Backups in {cfg.dir} ({data.files.length})</h2>
-    <table>
-      <thead><tr><th>File</th><th>Size</th><th>Created</th><th></th></tr></thead>
-      <tbody>
-        {#each data.files as f (f.name)}
-          <tr>
-            <td><code>{f.name}</code></td><td>{size(f.size)}</td><td>{fmtDateTime(f.modified)}</td>
-            <td style="text-align:right">
-              <button class="small" onclick={() => adminDownload(`/backup/files/${encodeURIComponent(f.name)}`, f.name)}>Download</button>
-              <button class="small ghost" onclick={() => remove(f.name)}>🗑</button>
-            </td>
-          </tr>
-        {:else}
-          <tr><td colspan="4" class="muted">No backups in this folder yet.</td></tr>
-        {/each}
-      </tbody>
-    </table>
+    <!-- Keyboard focus lets users scroll wide tables with the arrow keys. -->
+    <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
+    <div class="table-scroll" role="region" aria-label="Backup files table" tabindex="0">
+      <table>
+        <thead><tr><th>File</th><th>Size</th><th>Created</th><th></th></tr></thead>
+        <tbody>
+          {#each data.files as f (f.name)}
+            <tr>
+              <td><code>{f.name}</code></td><td>{size(f.size)}</td><td>{fmtDateTime(f.modified)}</td>
+              <td style="text-align:right">
+                <button class="small" onclick={() => adminDownload(`/backup/files/${encodeURIComponent(f.name)}`, f.name)}>Download</button>
+                <button class="small ghost" onclick={() => remove(f.name)}>🗑</button>
+              </td>
+            </tr>
+          {:else}
+            <tr><td colspan="4" class="muted">No backups in this folder yet.</td></tr>
+          {/each}
+        </tbody>
+      </table>
+    </div>
     <h3 style="margin-top:16px">Restore</h3>
     <p>Restoring signs everyone out and invalidates old signing links and API tokens. A combined restore also invalidates scoped calendar tokens and feeds.</p>
     {#if data.includes_calendar}

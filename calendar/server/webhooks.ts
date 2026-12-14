@@ -44,6 +44,7 @@ export function startWebhookWorker(store: CalendarStore, config: WebhookConfig) 
   }
 
   async function drain() {
+    store.pruneDeliveries();
     while (!stopped) {
       const delivery = store.nextDelivery(Date.now());
       if (!delivery) return;
@@ -55,6 +56,7 @@ export function startWebhookWorker(store: CalendarStore, config: WebhookConfig) 
       const attempts = delivery.attempts + 1;
       const when = attempts >= 8 ? null : Date.now() + Math.min(5000 * 2 ** (attempts - 1), 300_000);
       store.retry(delivery.id, attempts, when);
+      if (when === null) store.pruneDeliveries();
       if (when === null) {
         console.error(`Webhook ${delivery.id} (${delivery.type}) failed after ${attempts} attempts: ${failure}`);
       }

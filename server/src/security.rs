@@ -16,9 +16,20 @@ const CSP: &str = "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; sty
     object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'self'";
 
 pub async fn headers(State(st): State<AppState>, req: Request, next: Next) -> Response {
+    let api = req.uri().path() == "/api" || req.uri().path().starts_with("/api/");
     let mut res = next.run(req).await;
     let https = st.cfg.public_url.starts_with("https://");
     let h = res.headers_mut();
+    if api {
+        h.entry(header::CACHE_CONTROL).or_insert(HeaderValue::from_static("no-store"));
+        // Apply even to unauthenticated responses and requests without the header so
+        // intermediaries cannot reuse a signer-session response for another signer.
+        let varies = h.get_all(header::VARY).iter().filter_map(|v| v.to_str().ok())
+            .flat_map(|v| v.split(',')).any(|v| v.trim().eq_ignore_ascii_case("x-session") || v.trim() == "*");
+        if !varies {
+            h.append(header::VARY, HeaderValue::from_static("X-Session"));
+        }
+    }
     let html = h.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).is_some_and(|v| v.starts_with("text/html"));
     if html {
         h.insert(header::CONTENT_SECURITY_POLICY, HeaderValue::from_static(CSP));

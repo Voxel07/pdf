@@ -84,34 +84,42 @@
   <div class="card">
     <h2>Values</h2>
     {#if s.values.length === 0}<p class="muted">Nothing filled in yet.</p>{/if}
-    <table>
-      <thead><tr><th>Section</th><th>Field</th><th>Value</th></tr></thead>
-      <tbody>
-        {#each s.values.toSorted((a: any, b: any) => a.section - b.section) as v}
-          <tr>
-            <td class="muted">{sectionName(v.section)}</td>
-            <td>{v.field_name ?? v.field_id}</td>
-            <td>{#if v.image}<img src={v.image} alt="signature" style="max-height:50px" />{:else}{v.value}{/if}</td>
-          </tr>
-        {/each}
-      </tbody>
-    </table>
+    <!-- Keyboard focus lets users scroll wide tables with the arrow keys. -->
+    <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
+    <div class="table-scroll" role="region" aria-label="Signed values table" tabindex="0">
+      <table>
+        <thead><tr><th>Section</th><th>Field</th><th>Value</th></tr></thead>
+        <tbody>
+          {#each s.values.toSorted((a: any, b: any) => a.section - b.section) as v}
+            <tr>
+              <td class="muted">{sectionName(v.section)}</td>
+              <td>{v.field_name ?? v.field_id}</td>
+              <td>{#if v.image}<img src={v.image} alt="signature" style="max-height:50px" />{:else}{v.value}{/if}</td>
+            </tr>
+          {/each}
+        </tbody>
+      </table>
+    </div>
   </div>
 
   <div class="card">
     <h2>Audit trail</h2>
-    <table>
-      <thead><tr><th>When</th><th>Sections</th><th>Name</th><th>IP / client</th></tr></thead>
-      <tbody>
-        {#each s.rounds as r}
-          <tr>
-            <td>{fmtDateTime(r.created_at)}</td>
-            <td>{JSON.parse(r.sections).map(sectionName).join(', ')}</td>
-            <td>{r.signer_name}</td>
-            <td class="small muted">{r.ip} {r.user_agent}</td>
-          </tr>
-        {/each}
-      </tbody>
-    </table>
+    <!-- Keyboard focus lets users scroll wide tables with the arrow keys. -->
+    <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
+    <div class="table-scroll" role="region" aria-label="Signing rounds table" tabindex="0">
+      <table>
+        <thead><tr><th>When</th><th>Sections</th><th>Name</th><th>IP / client</th></tr></thead>
+        <tbody>
+          {#each s.rounds as r}
+            <tr>
+              <td>{fmtDateTime(r.created_at)}</td>
+              <td>{JSON.parse(r.sections).map(sectionName).join(', ')}</td>
+              <td>{r.signer_name}</td>
+              <td class="small muted">{r.ip} {r.user_agent}</td>
+            </tr>
+          {/each}
+        </tbody>
+      </table>
+    </div>
   </div>
 {/if}

@@ -47,6 +47,6 @@
 
 <style>
   .tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 14px; margin-bottom: 16px; }
-  .tile { text-decoration: none !important; color: inherit; margin: 0 !important; }
+  .tile { display: block; text-decoration: none !important; color: inherit; margin: 0 !important; }
   .num { font-size: 2rem; font-weight: 700; }
 </style>

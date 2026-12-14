@@ -85,7 +85,7 @@
 }
 
 * { box-sizing: border-box; }
-body { margin: 0; min-width: 320px; min-height: 100vh; background: var(--bg); color: var(--text); }
+body { margin: 0; min-width: 320px; min-height: 100dvh; background: var(--bg); color: var(--text); }
 a { color: var(--accent-text); text-decoration: none; }
 h1, h2, h3, p { margin: 0; }
 :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
@@ -128,7 +128,11 @@ fieldset:disabled input, fieldset:disabled textarea { opacity: 1; background: va
 .badge.accent { background: var(--accent-soft); color: var(--accent-text); }
 .row { display: flex; gap: 10px; align-items: center; }
 
-.site-header { position: sticky; top: 0; z-index: 20; background: var(--panel); border-bottom: 1px solid var(--border); }
+.site-header {
+  position: sticky; top: 0; z-index: 20; background: var(--panel); border-bottom: 1px solid var(--border);
+  padding-top: env(safe-area-inset-top, 0px);
+  padding-inline: env(safe-area-inset-left, 0px) env(safe-area-inset-right, 0px);
+}
 .header-inner, .workspace { width: min(100% - 36px, 1150px); margin-inline: auto; }
 .header-inner, .brand, .header-actions, .toolbar, .controls { display: flex; align-items: center; }
 .header-inner { justify-content: space-between; gap: 10px; min-height: 52px; padding-block: 8px; flex-wrap: wrap; }
@@ -164,6 +168,7 @@ fieldset:disabled input, fieldset:disabled textarea { opacity: 1; background: va
 .month-grid.creatable .day { cursor: cell; }
 .month-grid.dragging .day { cursor: ew-resize; }
 .day {
+  position: relative;
   display: flex; min-width: 0; min-height: 96px; flex-direction: column; align-items: stretch; gap: 3px;
   padding: 5px; background: var(--panel); color: var(--text);
 }
@@ -175,6 +180,8 @@ fieldset:disabled input, fieldset:disabled textarea { opacity: 1; background: va
   align-self: start; width: 26px; height: 26px; padding: 0; border: 0; border-radius: 50%;
   background: transparent; color: inherit; font-size: 0.85rem; font-weight: 600;
 }
+.day-loading { display: block; height: 7px; width: 65%; margin: 3px auto; border-radius: 4px; background: var(--border); pointer-events: none; }
+.day-indicators, .touch-hint { display: none; }
 .day-number:hover:not(:disabled) { background: var(--hover); }
 .day-number.current, .day-number.current:hover:not(:disabled) { background: var(--accent); color: var(--on-accent); }
 .event-chip {
@@ -190,6 +197,9 @@ fieldset:disabled input, fieldset:disabled textarea { opacity: 1; background: va
 .overflow { align-self: start; padding: 0 4px; border: 0; background: transparent; color: var(--muted); font-size: 0.75rem; font-weight: 600; }
 .overflow:hover:not(:disabled) { background: transparent; color: var(--accent-text); }
 
+.load-status { margin-bottom: 14px; color: var(--muted); }
+.load-error { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 14px; padding: 12px; border-radius: var(--radius); background: var(--danger-soft); color: var(--danger); overflow-wrap: anywhere; }
+.load-error button { flex-shrink: 0; }
 .agenda { padding: 16px; }
 .agenda header { display: flex; justify-content: space-between; align-items: start; gap: 8px; padding-bottom: 12px; border-bottom: 1px solid var(--border); }
 .agenda h3 { font-size: 1rem; line-height: 1.35; }
@@ -208,7 +218,10 @@ fieldset:disabled input, fieldset:disabled textarea { opacity: 1; background: va
 .login-card h1 { margin-block: 12px 10px; font-size: 1.5rem; }
 
 dialog {
-  width: min(34rem, 100% - 24px); max-height: calc(100dvh - 24px); padding: 18px;
+  width: min(34rem, 100% - 24px - env(safe-area-inset-left, 0px) - env(safe-area-inset-right, 0px));
+  max-height: calc(100dvh - 24px - env(safe-area-inset-top, 0px) - env(safe-area-inset-bottom, 0px));
+  inset: env(safe-area-inset-top, 0px) env(safe-area-inset-right, 0px) env(safe-area-inset-bottom, 0px) env(safe-area-inset-left, 0px);
+  margin: auto; overflow-y: auto; overscroll-behavior: contain; padding: 18px;
   border: 1px solid var(--border); border-radius: 12px; background: var(--panel); color: var(--text);
   box-shadow: 0 10px 40px rgba(0, 0, 0, 0.25);
 }
@@ -244,13 +257,43 @@ dialog .dialog-calendar { margin-top: 2px; font-size: 0.85rem; }
   .controls .primary { margin-left: auto; }
   .user { display: none; }
   .weekdays span { padding: 8px 2px; text-align: center; font-size: 0.7rem; }
-  .day { min-height: 58px; padding: 3px; align-items: center; }
-  .day-number { align-self: center; }
-  .event-chip { width: 7px; height: 7px; padding: 0; margin: 0 auto; border-radius: 50%; background: var(--accent-text); color: transparent; }
-  .event-chip.all-day, .event-chip.all-day:hover:not(:disabled) { background: var(--accent-text); color: transparent; }
-  .event-dot { display: none; }
-  .overflow { padding: 0; font-size: 0.63rem; }
 }
 @media (max-width: 27rem) {
   .date-fields { grid-template-columns: minmax(0, 1fr); gap: 0; }
+}
+
+/* Large native targets on phones and touch devices, including tablet month grids. */
+@media (max-width: 36rem), (pointer: coarse) {
+  button, .btn, button.small, .btn.small, select, input:not([type='checkbox']) { min-height: 44px; min-width: 44px; }
+  input, select, textarea { font-size: 16px; }
+  .month-nav button { width: 44px; height: 44px; }
+  .checkbox { min-height: 44px; }
+  .workspace { padding-bottom: calc(80px + env(safe-area-inset-bottom, 0px)); }
+  .day { min-height: 68px; padding: 0; }
+  .day-number {
+    position: absolute; inset: 0; width: 100%; height: 100%; border-radius: 0; min-width: 0;
+    display: flex; flex-direction: column; justify-content: flex-start; gap: 5px; padding: 6px 0;
+  }
+  .day-loading { position: absolute; top: 43px; left: 20%; width: 60%; }
+  .day-number-value { display: grid; place-items: center; width: 28px; height: 28px; border-radius: 50%; }
+  .day-number.current, .day-number.current:hover:not(:disabled) { background: transparent; color: inherit; }
+  .day-number.current .day-number-value { background: var(--accent); color: var(--on-accent); }
+  .day-number:focus-visible { outline-offset: -3px; }
+  .day-indicators { display: flex; align-items: center; justify-content: center; gap: 3px; min-height: 8px; }
+  .day-indicator { width: 5px; height: 5px; border-radius: 50%; background: var(--accent-text); }
+  .day-indicator.cancelled { opacity: 0.45; }
+  .day-more { font-size: 10px; line-height: 1; }
+  .event-chip, .overflow, .desktop-hint { display: none; }
+  .touch-hint { display: inline; }
+}
+@media (max-width: 36rem) {
+  .header-inner { display: grid; grid-template-columns: minmax(0, 1fr); gap: 6px; }
+  .brand { width: 100%; }
+  .switcher { flex: 1; max-width: none; width: 0; }
+  .header-actions { display: grid; grid-template-columns: 1fr 1fr 44px 1fr; gap: 4px; }
+  .header-actions button { padding-inline: 8px; }
+}
+@media (max-width: 340px) {
+  .workspace { width: 100%; }
+  .toolbar { padding-inline: 10px; }
 }

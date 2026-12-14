@@ -1,7 +1,7 @@
 <script lang="ts">
   import { onMount, tick } from 'svelte';
   import { request, SignInRequired } from './lib/api';
-  import { dateKey, eventsOnDay, isoFromInput, localDate, localInput, monthDays, moveDay } from './lib/dates';
+  import { dateKey, groupEventsByDay, isoFromInput, localDate, localInput, monthDays, moveDay } from './lib/dates';
   import type { CalendarEvent, CalendarInfo, EventInput, UiSessionInfo } from './lib/events';
   import Snackbar from './lib/Snackbar.svelte';
   import { nextTheme, theme } from './lib/theme.svelte';
@@ -13,7 +13,9 @@
   const dayLabel = new Intl.DateTimeFormat(undefined, { weekday: 'long', month: 'long', day: 'numeric' });
   const shortDay = new Intl.DateTimeFormat(undefined, { month: 'short', day: 'numeric' });
   const eventTime = new Intl.DateTimeFormat(undefined, { hour: 'numeric', minute: '2-digit' });
-  const weekdays = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
+  // Dates follow the browser locale; action text remains English. Start with a known Monday.
+  const weekdayLabel = new Intl.DateTimeFormat(undefined, { weekday: 'short' });
+  const weekdays = Array.from({ length: 7 }, (_, index) => weekdayLabel.format(new Date(2026, 0, 5 + index)));
   const timeZone = Intl.DateTimeFormat().resolvedOptions().timeZone;
 
   let phase = $state<'loading' | 'signed-out' | 'unavailable' | 'ready'>('loading');
@@ -25,18 +27,27 @@
   let selectedDay = $state(today);
   let events = $state<CalendarEvent[]>([]);
   let loadError = $state('');
-  let visibleDays = $derived(monthDays(month).map((day) => ({
+  let eventsLoading = $state(false);
+  let dayKeys = $derived(monthDays(month));
+  let groupedEvents = $derived(groupEventsByDay(events, dayKeys));
+  let visibleDays = $derived(dayKeys.map((day) => ({
     key: day,
     inMonth: localDate(day).getMonth() === month.getMonth(),
-    events: eventsOnDay(events, day),
+    events: groupedEvents.get(day) ?? [],
   })));
-  let agenda = $derived(eventsOnDay(events, selectedDay));
-  let feedUrl = $derived(current ? new URL(current.feed_url, window.location.origin).href : '');
+  let agenda = $derived(groupedEvents.get(selectedDay) ?? []);
+  let issuedFeedUrl = $state('');
+  let feedCreatedAt = $state<string | null>(null);
+  let feedBusy = $state(false);
+  let feedError = $state('');
+  let feedConfirm = $state<'rotate' | 'revoke'>();
+  let feedUrl = $derived(issuedFeedUrl || (current?.feed_url ? new URL(current.feed_url, window.location.origin).href : ''));
+  let loadVersion = 0;
 
   // Pressing on a day and dragging across others selects a range for a new multi-day event.
   let grid = $state<HTMLDivElement>();
-  let drag = $state<{ pointerId: number; anchor: string; current: string; touch: boolean; x: number; y: number }>();
-  let range = $derived(drag && !drag.touch
+  let drag = $state<{ pointerId: number; anchor: string; current: string }>();
+  let range = $derived(drag
     ? (drag.anchor <= drag.current ? [drag.anchor, drag.current] : [drag.current, drag.anchor])
     : undefined);
 
@@ -116,7 +127,7 @@
       await openCalendar(session.calendars.some((calendar) => calendar.id === saved) ? saved! : fallback.id);
       if (linkedCalendar === 'shared' && !loadError && calendarId === linkedCalendar) {
         await tick();
-        openEventLink(link);
+        await openEventLink(link);
       }
     } catch (error) {
       if (!handle(error)) {
@@ -126,7 +137,7 @@
     }
   }
 
-  function openEventLink(link: URLSearchParams) {
+  async function openEventLink(link: URLSearchParams) {
     const action = link.get('action');
     const id = link.get('event');
     if (!id) {
@@ -136,7 +147,11 @@
       }
       return;
     }
-    const event = events.find((item) => item.id === id);
+    let event = events.find((item) => item.id === id);
+    if (!event) {
+      try { event = await request<CalendarEvent>(`/events/${encodeURIComponent(id)}?calendar=shared`); }
+      catch (error) { if (!handle(error)) notify((error as Error).message); return; }
+    }
     if (!event) {
       notify('Event not found');
       return;
@@ -151,14 +166,20 @@
     calendarId = id;
     localStorage.setItem(SELECTED_KEY, id);
     loadError = '';
+    eventsLoading = true;
+    const version = ++loadVersion;
+    const days = monthDays(month);
+    const query = new URLSearchParams({ calendar: id, from: moveDay(days[0], -7), to: moveDay(days[days.length - 1], 8) });
     try {
-      const result = await request<{ events: CalendarEvent[] }>('/events?calendar=' + encodeURIComponent(id));
-      if (calendarId === id) events = result.events;
+      const result = await request<{ events: CalendarEvent[] }>('/events?' + query);
+      if (calendarId === id && version === loadVersion) events = result.events;
     } catch (error) {
-      if (!handle(error) && calendarId === id) {
+      if (!handle(error) && calendarId === id && version === loadVersion) {
         events = [];
         loadError = (error as Error).message;
       }
+    } finally {
+      if (version === loadVersion) eventsLoading = false;
     }
   }
 
@@ -166,6 +187,7 @@
     const date = localDate(day);
     if (date.getMonth() !== month.getMonth() || date.getFullYear() !== month.getFullYear()) {
       month = new Date(date.getFullYear(), date.getMonth(), 1);
+      if (calendarId) void openCalendar(calendarId);
     }
     selectedDay = day;
   }
@@ -193,40 +215,39 @@
     return document.elementFromPoint(x, y)?.closest<HTMLElement>('[data-day]')?.dataset.day;
   }
 
+  function compactDays() {
+    return window.matchMedia('(max-width: 36rem), (pointer: coarse)').matches;
+  }
+
+  function activateDay(day: string) {
+    const again = day === selectedDay;
+    select(day);
+    if (compactDays() && again && writable) openEditor(undefined, { start: day, end: day, allDay: false });
+  }
+
   function pointerDown(event: PointerEvent) {
-    if (drag || event.button !== 0) return;
+    // Touch and compact layouts use the native full-cell button, including keyboard activation.
+    if (drag || event.button !== 0 || event.pointerType === 'touch' || compactDays()) return;
     const target = event.target as HTMLElement;
     if (target.closest('.event-chip, .overflow')) return;
     const day = target.closest<HTMLElement>('[data-day]')?.dataset.day;
     if (!day) return;
-    const touch = event.pointerType === 'touch';
-    drag = { pointerId: event.pointerId, anchor: day, current: day, touch, x: event.clientX, y: event.clientY };
-    if (!touch) {
-      // Keeps the drag from selecting text and follows the pointer outside the grid.
-      event.preventDefault();
-      grid?.setPointerCapture(event.pointerId);
-    }
+    drag = { pointerId: event.pointerId, anchor: day, current: day };
+    // Keeps the drag from selecting text and follows the pointer outside the grid.
+    event.preventDefault();
+    grid?.setPointerCapture(event.pointerId);
   }
 
   function pointerMove(event: PointerEvent) {
-    if (!drag || event.pointerId !== drag.pointerId || drag.touch) return;
+    if (!drag || event.pointerId !== drag.pointerId) return;
     const day = dayAt(event.clientX, event.clientY);
     if (day && day !== drag.current) drag.current = day;
   }
 
   function pointerUp(event: PointerEvent) {
     if (!drag || event.pointerId !== drag.pointerId) return;
-    const { anchor, touch, x, y } = drag;
-    const end = touch ? anchor : drag.current;
+    const { anchor, current: end } = drag;
     drag = undefined;
-    if (touch) {
-      // A tap selects the day; tapping the selected day again starts a new event there.
-      if (Math.hypot(event.clientX - x, event.clientY - y) > 10) return;
-      const again = anchor === selectedDay;
-      select(anchor);
-      if (again && writable) openEditor(undefined, { start: anchor, end: anchor, allDay: false });
-      return;
-    }
     const [first, last] = anchor <= end ? [anchor, end] : [end, anchor];
     select(first);
     if (!writable) return;
@@ -353,9 +374,41 @@
     }
   }
 
-  function openSubscription() {
+  async function openSubscription() {
     copied = false;
+    issuedFeedUrl = '';
+    feedError = '';
+    feedConfirm = undefined;
+    feedCreatedAt = null;
     subscription?.showModal();
+    if (calendarId === 'shared') return;
+    feedBusy = true;
+    try {
+      const status = await request<{ created_at: string | null }>(`/calendars/${calendarId}/feed`);
+      feedCreatedAt = status.created_at;
+    } catch (error) { if (!handle(error)) feedError = (error as Error).message; }
+    finally { feedBusy = false; }
+  }
+
+  async function changeFeed(action: 'rotate' | 'revoke') {
+    if (feedBusy) return;
+    feedBusy = true;
+    feedError = '';
+    copied = false;
+    try {
+      const path = `/calendars/${calendarId}/feed`;
+      if (action === 'revoke') {
+        await request<void>(path, { method: 'DELETE' });
+        issuedFeedUrl = '';
+        feedCreatedAt = null;
+      } else {
+        const result = await request<{ feed_url: string; created_at: string }>(path, { method: 'POST' });
+        issuedFeedUrl = new URL(result.feed_url, location.origin).href;
+        feedCreatedAt = result.created_at;
+      }
+      feedConfirm = undefined;
+    } catch (error) { if (!handle(error)) feedError = (error as Error).message; }
+    finally { feedBusy = false; }
   }
 
   async function copyFeed(input: HTMLInputElement) {
@@ -556,9 +609,16 @@
         {#if writable}<button class="primary" onclick={() => openEditor()}>New event</button>{/if}
       </div>
     </div>
-    {#if loadError}<p class="error" role="alert">{loadError}</p>{/if}
+    {#if eventsLoading}
+      <p class="load-status" role="status">Loading events…</p>
+    {:else if loadError}
+      <div class="load-error">
+        <p role="alert"><strong>Events unavailable.</strong> {loadError}</p>
+        <button onclick={() => void openCalendar(calendarId)}>Retry</button>
+      </div>
+    {/if}
 
-    <div class="workspace-grid">
+    <div class="workspace-grid" aria-busy={eventsLoading}>
       <section class="month-panel" aria-label={monthLabel.format(month)}>
         <div class="weekdays" aria-hidden="true">
           {#each weekdays as day (day)}<span>{day}</span>{/each}
@@ -582,9 +642,16 @@
                 class:current={day.key === today}
                 aria-pressed={day.key === selectedDay}
                 aria-current={day.key === today ? 'date' : undefined}
-                aria-label={`${dayLabel.format(localDate(day.key))}, ${day.events.length} ${day.events.length === 1 ? 'event' : 'events'}`}
-                onclick={() => select(day.key)}
-              >{Number(day.key.slice(-2))}</button>
+                aria-label={`${dayLabel.format(localDate(day.key))}, ${eventsLoading ? 'loading events' : loadError ? 'events unavailable' : `${day.events.length} ${day.events.length === 1 ? 'event' : 'events'}`}`}
+                onclick={() => activateDay(day.key)}
+              >
+                <span class="day-number-value">{Number(day.key.slice(-2))}</span>
+                <span class="day-indicators" aria-hidden="true">
+                  {#each day.events.slice(0, 3) as event (event.id)}<span class="day-indicator" class:cancelled={event.status === 'cancelled'}></span>{/each}
+                  {#if day.events.length > 3}<span class="day-more">+</span>{/if}
+                </span>
+              </button>
+              {#if eventsLoading && day.events.length === 0}<span class="day-loading" aria-hidden="true"></span>{/if}
               {#each day.events.slice(0, 2) as event (event.id)}
                 <button
                   class="event-chip"
@@ -614,7 +681,11 @@
             <button class="small" aria-label="Add an event on this day" onclick={() => openEditor()}>Add</button>
           {/if}
         </header>
-        {#if agenda.length === 0}
+        {#if eventsLoading}
+          <p class="empty">Loading this day’s events…</p>
+        {:else if loadError}
+          <p class="empty">This day’s events are unavailable. Use Retry to load the calendar again.</p>
+        {:else if agenda.length === 0}
           <p class="empty">No events scheduled.</p>
         {:else}
           <ul>
@@ -630,7 +701,7 @@
           </ul>
         {/if}
         {#if writable}
-          <p class="hint">Click a day to add an event, or drag across days for a multi-day event.</p>
+          <p class="hint"><span class="desktop-hint">Click a day to add an event, or drag across days for a multi-day event.</span><span class="touch-hint">Tap a day to see its agenda. Tap it again or choose Add to create an event.</span></p>
         {/if}
       </aside>
     </div>
@@ -697,11 +768,34 @@
   <dialog bind:this={subscription} aria-labelledby="subscribe-title">
     <h2 id="subscribe-title">Subscribe to {current?.name}</h2>
     <p>Add this read-only link in Google Calendar or Apple Calendar. Anyone with the link can view the feed.</p>
-    <label for="feed-url">Subscription URL</label>
-    <input id="feed-url" type="url" readonly value={feedUrl} bind:this={feedInput} />
+    {#if feedUrl}
+      <label for="feed-url">Subscription URL</label>
+      <input id="feed-url" type="url" readonly value={feedUrl} bind:this={feedInput} />
+      {#if calendarId !== 'shared'}<p>Save this link now. The secret is shown only once.</p>{/if}
+    {:else if feedCreatedAt}
+      <p>A feed link is active. Its secret cannot be retrieved. Use your saved link or ask a calendar editor for it.</p>
+    {:else if !writable}
+      <p>Ask a calendar editor to generate and share a subscription link.</p>
+    {/if}
+    {#if feedError}<p class="error" role="alert">{feedError}</p>{/if}
+    {#if feedConfirm}
+      <p>{feedConfirm === 'rotate' ? 'Replace the subscription link?' : 'Revoke the subscription link?'} Existing subscriptions will lose access immediately.</p>
+      <div class="dialog-actions">
+        <button disabled={feedBusy} onclick={() => { feedConfirm = undefined; }}>Keep link</button>
+        <button class="danger" disabled={feedBusy} onclick={() => changeFeed(feedConfirm!)}>{feedConfirm === 'rotate' ? 'Replace link' : 'Revoke link'}</button>
+      </div>
+    {/if}
     <div class="dialog-actions">
-      <button onclick={() => subscription?.close()}>Done</button>
-      <button class="primary" onclick={() => { if (feedInput) void copyFeed(feedInput); }}>{copied ? 'Copied' : 'Copy link'}</button>
+      <button disabled={feedBusy} onclick={() => subscription?.close()}>Done</button>
+      {#if calendarId !== 'shared' && writable && !feedConfirm}
+        {#if feedCreatedAt}
+          <button disabled={feedBusy} onclick={() => { feedConfirm = 'revoke'; }}>Revoke link</button>
+          <button disabled={feedBusy} onclick={() => { feedConfirm = 'rotate'; }}>Rotate link</button>
+        {:else}
+          <button disabled={feedBusy} onclick={() => changeFeed('rotate')}>Generate link</button>
+        {/if}
+      {/if}
+      {#if feedUrl}<button class="primary" onclick={() => { if (feedInput) void copyFeed(feedInput); }}>{copied ? 'Copied' : 'Copy link'}</button>{/if}
     </div>
   </dialog>
 

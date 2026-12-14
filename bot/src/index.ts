@@ -23,7 +23,27 @@ import { config } from './config';
 const client = new Client({
   intents: [GatewayIntentBits.Guilds, GatewayIntentBits.GuildMessages, GatewayIntentBits.MessageContent, GatewayIntentBits.GuildScheduledEvents, GatewayIntentBits.DirectMessages],
   partials: [Partials.Channel, Partials.GuildScheduledEvent, Partials.User],
+  allowedMentions: { parse: [], repliedUser: false },
 });
+
+// A small burst permits registration's command → button → modal flow. Staff in a
+// configured guild are exempt; DM users use the ordinary limit.
+const cooldowns = new Map<string, { tokens: number; at: number }>();
+function cooldown(userId: string, staff = false): number {
+  if (staff) return 0;
+  const now = Date.now();
+  for (const [id, entry] of cooldowns) {
+    if (now - entry.at > 60_000) cooldowns.delete(id);
+  }
+  const previous = cooldowns.get(userId) ?? { tokens: 4, at: now };
+  const tokens = Math.min(4, previous.tokens + (now - previous.at) / 3000);
+  if (tokens < 1) return Math.ceil((1 - tokens) * 3);
+  if (cooldowns.size >= 10_000) cooldowns.delete(cooldowns.keys().next().value!);
+  cooldowns.set(userId, { tokens: tokens - 1, at: now });
+  return 0;
+}
+
+const guildAllowed = (guildId: string | null) => !config.guildId || !guildId || guildId === config.guildId;
 
 // "purpose" encodes what to deliver after registration: event | equip | tpl:<slug>
 type Purpose = string;
@@ -79,11 +99,13 @@ function docEmbed(s: Submission, intro: string) {
     .addFields({ name: 'Status', value: s.valid ? `valid until ${fmt(s.valid_until)}` : s.status, inline: true });
 }
 
-async function notifyStaff(text: string) {
+async function notifyStaff(text: string, user: User) {
   if (!config.notifyChannelId) return;
   try {
     const ch = await client.channels.fetch(config.notifyChannelId);
-    if (ch?.isSendable()) await ch.send(text);
+    if (ch?.isSendable() && 'guildId' in ch && guildAllowed(ch.guildId as string)) {
+      await ch.send({ content: text, allowedMentions: { parse: [], users: [user.id], repliedUser: false } });
+    }
   } catch (e) {
     console.warn('notify failed', e);
   }
@@ -129,10 +151,41 @@ function isStaff(message: Message) {
 async function privateReply(message: Message, payload: string | MessageCreateOptions) {
   const options = typeof payload === 'string' ? { content: payload } : payload;
   options.allowedMentions = { parse: [], repliedUser: false };
-  if (!message.inGuild()) return message.reply(options);
-  if (!(await dm(message.author, options))) {
-    return message.reply({ content: 'I could not DM you. Enable direct messages from server members to receive private replies.', allowedMentions: { repliedUser: false } });
+  if (!message.inGuild()) {
+    await message.reply(options);
+    return true;
   }
+  if (!(await dm(message.author, options))) {
+    await message.reply({ content: 'I could not DM you. Enable direct messages from server members to receive private replies.' });
+    return false;
+  }
+  return true;
+}
+
+/** Bound both text and buttons, and keep every document's link available. */
+async function documentReplies(message: Message, heading: string, submissions: Submission[]) {
+  let content = '';
+  let components: ActionRowBuilder<ButtonBuilder>[] = [];
+  async function flush() {
+    if (!content && !components.length) return true;
+    const sent = await privateReply(message, { content: content || 'Documents', components });
+    content = '';
+    components = [];
+    return sent;
+  }
+  // Chunk even unexpectedly long names/account lists without exceeding Discord's limit.
+  for (const char of heading) {
+    if (content.length + char.length > 1900 && !(await flush())) return;
+    content += char;
+  }
+  if (!submissions.length) content += '\nNo documents.';
+  for (const s of submissions) {
+    const line = `\n• **${s.template_name.slice(0, 250)}** — ${s.valid ? `✅ valid until ${fmt(s.valid_until)}` : s.status === 'pending' ? '✍️ waiting for your signature' : s.status}`;
+    if ((content.length + line.length > 1900 || components.length === 5) && !(await flush())) return;
+    content += line;
+    components.push(linkRow(s.url, s.template_name.slice(0, 70) || 'Open document'));
+  }
+  await flush();
 }
 
 function eventCommand(args: string, eventsUrl: URL) {
@@ -156,7 +209,7 @@ async function handleCommand(message: Message, command: string, args: string) {
   const reply = (payload: string | MessageCreateOptions) => privateReply(message, payload);
   const help = (intro?: string) => message.reply({
     content: commandHelp(staff, Boolean(config.apiKey), Boolean(config.eventsUrl), intro),
-    allowedMentions: { repliedUser: false },
+    allowedMentions: { parse: [], repliedUser: false },
   });
   if (command === 'help') return help();
   if (command === 'event' && config.eventsUrl) {
@@ -207,9 +260,7 @@ async function handleCommand(message: Message, command: string, args: string) {
       }
       const subs = view.submissions.filter((s) => s.status !== 'revoked');
       if (!subs.length) return reply({ content: 'You have no documents yet.' });
-      const lines = subs.map((s) => `• **${s.template_name}** — ${s.valid ? `✅ valid until ${fmt(s.valid_until)}` : s.status === 'pending' ? '✍️ waiting for your signature' : `⚠️ ${s.status}`}`);
-      const rows = subs.slice(0, 5).map((s) => linkRow(s.url, s.template_name.slice(0, 70)));
-      return reply({ content: `Registered as **${view.person.name}**\n${lines.join('\n')}`, components: rows });
+      return documentReplies(message, `Registered as **${view.person.name}**`, subs);
     }
 
     case 'handout': {
@@ -242,8 +293,7 @@ async function handleCommand(message: Message, command: string, args: string) {
       if (status) {
         try {
           const v = await api.person(target.id);
-          const lines = v.submissions.map((s) => `• **${s.template_name}** — ${s.valid ? `valid until ${fmt(s.valid_until)}` : s.status}`);
-          return reply({ content: `**${v.person.name}** (${v.discord_accounts.map((a) => a.discord_id).join(', ')})\n${lines.join('\n') || 'no documents'}` });
+          return documentReplies(message, `**${v.person.name}** (${v.discord_accounts.map((a) => a.discord_id).join(', ')})`, v.submissions);
         } catch (e) {
           if (e instanceof ApiError && e.status === 404) return reply({ content: `${target} is not registered.` });
           throw e;
@@ -277,10 +327,15 @@ async function handleCommand(message: Message, command: string, args: string) {
 
 client.on(Events.MessageCreate, async (message) => {
   if (message.author.bot || !message.content.startsWith('!')) return;
-  if (config.guildId && message.guildId && message.guildId !== config.guildId) return;
+  if (!guildAllowed(message.guildId)) return;
   const input = message.content.slice(1).trim();
   const command = input.split(/\s+/, 1)[0];
   try {
+    const wait = cooldown(message.author.id, isStaff(message));
+    if (wait) {
+      await privateReply(message, `Please wait ${wait} seconds before trying another command.`);
+      return;
+    }
     await handleCommand(message, command.toLowerCase(), input.slice(command.length).trim());
   } catch (error) {
     console.error('message command failed', error);
@@ -293,22 +348,30 @@ async function handleInteraction(i: Interaction) {
   if (i.isButton() && i.customId.startsWith('regbtn:')) return i.showModal(registerModal(i.customId.slice(7)));
 
   if (i.isModalSubmit() && i.customId.startsWith('reg:')) {
+    await i.deferReply({ flags: MessageFlags.Ephemeral });
     const purpose = i.customId.slice(4);
     // a registered person keeps their name; the server refuses a different one
     const view = await api.register(i.user.id, i.fields.getTextInputValue('name').trim(), i.user.username, i.fields.getTextInputValue('zip').trim());
     const name = view.person.name;
-    if (purpose === 'none') return i.reply({ content: `✅ Registered as **${name}**.`, flags: MessageFlags.Ephemeral });
+    if (purpose === 'none') return i.editReply({ content: `✅ Registered as **${name}**.` });
     const out = await resolve(i.user, purpose);
-    if (out.kind === 'valid') return i.reply({ content: `✅ Registered as **${name}**. Your waiver is valid until ${fmt(out.sub.valid_until)}.`, flags: MessageFlags.Ephemeral });
+    if (out.kind === 'valid') return i.editReply({ content: `✅ Registered as **${name}**. Your waiver is valid until ${fmt(out.sub.valid_until)}.` });
     if (out.kind === 'link') {
-      return i.reply({ content: `✅ Registered as **${name}**.`, embeds: [docEmbed(out.sub, introFor(purpose, out.sub))], components: [linkRow(out.sub.url)], flags: MessageFlags.Ephemeral });
+      return i.editReply({ content: `✅ Registered as **${name}**.`, embeds: [docEmbed(out.sub, introFor(purpose, out.sub))], components: [linkRow(out.sub.url)] });
     }
   }
 }
 
 client.on(Events.InteractionCreate, async (i) => {
-  if (!config.apiKey) return;
+  if (!config.apiKey || !guildAllowed(i.guildId)) return;
+  if (!(i.isButton() && i.customId.startsWith('regbtn:')) && !(i.isModalSubmit() && i.customId.startsWith('reg:'))) return;
   try {
+    const roles = i.member?.roles;
+    const staff = Boolean(i.guildId && (config.adminRoleIds.length
+      ? roles && (Array.isArray(roles) ? roles.some((id) => config.adminRoleIds.includes(id)) : roles.cache.some((role) => config.adminRoleIds.includes(role.id)))
+      : i.memberPermissions?.has('ManageGuild')));
+    const wait = cooldown(i.user.id, staff);
+    if (wait) return await i.reply({ content: `Please wait ${wait} seconds before trying again.`, flags: MessageFlags.Ephemeral });
     await handleInteraction(i);
   } catch (e) {
     console.error(e);
@@ -322,7 +385,8 @@ client.on(Events.InteractionCreate, async (i) => {
 
 // Clicking "Interested" on a Discord scheduled event counts as signing up.
 client.on(Events.GuildScheduledEventUserAdd, async (event, user) => {
-  if (!config.apiKey || !config.watchScheduledEvents) return;
+  if (!config.apiKey || !config.watchScheduledEvents || !guildAllowed(event.guildId) || user.bot) return;
+  if (cooldown(user.id)) return;
   try {
     const name = event.name ?? 'the event';
     const out = await resolve(user, 'event');
@@ -331,7 +395,7 @@ client.on(Events.GuildScheduledEventUserAdd, async (event, user) => {
       out.kind === 'need_name'
         ? await dm(user, { content: `Thanks for signing up for **${name}**! Please register your full name so we can send you the waiver to sign.`, components: [registerRow('event')] })
         : await dm(user, { content: `Thanks for signing up for **${name}**!`, embeds: [docEmbed(out.sub, introFor('event', out.sub))], components: [linkRow(out.sub.url, 'Sign waiver')] });
-    if (!ok) await notifyStaff(`⚠️ ${user} signed up for **${name}** but has no valid waiver and their DMs are closed.`);
+    if (!ok) await notifyStaff(`⚠️ ${user} signed up for **${name}** but has no valid waiver and their DMs are closed.`, user);
   } catch (e) {
     console.error('scheduled event handler', e);
   }

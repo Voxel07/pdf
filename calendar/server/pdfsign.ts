@@ -1,5 +1,5 @@
 import { createHash, randomBytes } from 'node:crypto';
-import { HttpError, parseEvent, SHARED, type CalendarStore } from './events';
+import { HttpError, matchesEtag, parseEvent, SHARED, type CalendarStore } from './events';
 
 const prefix = '/internal/pdfsign';
 const uuid = '[0-9a-f-]{36}';
@@ -38,9 +38,10 @@ export async function handlePdfsign(
     if (store.findCredential(digest(feed[1]))?.scope !== 'calendar') {
       throw new HttpError(404, 'Calendar feed not found.', 'not_found');
     }
-    return new Response(store.renderFeed('pdfsign events', { pdfsign: true, publicUrl }), {
-      headers: { 'Content-Type': 'text/calendar; charset=utf-8' },
-    });
+    const etag = store.feedEtag('pdfsign events', SHARED, true, publicUrl);
+    const headers = { 'Content-Type': 'text/calendar; charset=utf-8', 'Cache-Control': 'private, no-cache', ETag: etag };
+    if (matchesEtag(request, etag)) return new Response(null, { status: 304, headers });
+    return new Response(store.renderFeed('pdfsign events', { pdfsign: true, publicUrl }), { headers });
   }
 
   const credential = credentialPath.exec(pathname);

@@ -31,6 +31,8 @@ mkdir -p data export
 docker compose up -d --build pdfsign
 ```
 
+Keep deployment settings in the root `.env`; Compose forwards only the variables each service needs. If you add custom environment settings, add them to that service’s `environment` mapping too.
+
 Put a TLS reverse proxy in front of port 8080 and set `PUBLIC_URL` to the public HTTPS origin. Set `TRUSTED_PROXIES` to the exact proxy peer addresses as seen by pdfsign, and configure those proxies to set or append the client address to `X-Forwarded-For`. With the default empty list, every request uses the connecting peer's address for rate limiting and audit records. This can group all signers behind an unconfigured proxy under one limit.
 
 To run signing on its own, start the `pdfsign` service. Docker Compose starts the bot only when explicitly requested or when the `bot` profile is active.

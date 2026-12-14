@@ -32,8 +32,8 @@ pub struct Config {
 }
 
 /// Parsed template PDFs by template id, checked against the stored SHA-256.
-type TemplateCache = HashMap<String, (String, Arc<lopdf::Document>)>;
-const TEMPLATE_CACHE_ENTRIES: usize = 16;
+type TemplateCache = HashMap<String, (String, Arc<lopdf::Document>, usize)>;
+const TEMPLATE_CACHE_BYTES: usize = 128 * 1024 * 1024;
 
 #[derive(Clone)]
 pub struct AppState {
@@ -139,22 +139,33 @@ impl AppState {
         tokio::task::spawn_blocking(f).await.map_err(|e| AppError::from(anyhow::anyhow!("worker failed: {e}")))
     }
 
+    #[cfg(test)]
+    pub(crate) async fn pause_cpu(&self) -> tokio::sync::OwnedSemaphorePermit {
+        self.cpu.clone().acquire_many_owned(self.cpu.available_permits() as u32).await.unwrap()
+    }
+
     /// The parsed template PDF, from the cache when its hash still matches.
     pub async fn template_document(&self, template_id: &str, sha256: &str) -> AppResult<Arc<lopdf::Document>> {
-        if let Some((hash, doc)) = self.templates.lock().unwrap().get(template_id) {
+        if let Some((hash, doc, _)) = self.templates.lock().unwrap().get(template_id) {
             if hash == sha256 {
                 return Ok(doc.clone());
             }
         }
         let bytes = crate::service::template_pdf(self, template_id).await?;
-        let doc = Arc::new(self.blocking(move || crate::pdf::load(&bytes)).await??);
+        let (doc, bytes) = self.blocking(move || -> anyhow::Result<_> {
+            let doc = crate::pdf::load(&bytes)?;
+            let bytes = crate::pdf::approximate_bytes(&doc) + 256;
+            Ok((Arc::new(doc), bytes))
+        }).await??;
         let mut cache = self.templates.lock().unwrap();
-        if cache.len() >= TEMPLATE_CACHE_ENTRIES && !cache.contains_key(template_id) {
-            if let Some(key) = cache.keys().next().cloned() {
+        cache.remove(template_id);
+        if bytes <= TEMPLATE_CACHE_BYTES {
+            while cache.values().map(|(_, _, bytes)| *bytes).sum::<usize>() + bytes > TEMPLATE_CACHE_BYTES {
+                let Some(key) = cache.keys().next().cloned() else { break };
                 cache.remove(&key);
             }
+            cache.insert(template_id.to_string(), (sha256.to_string(), doc.clone(), bytes));
         }
-        cache.insert(template_id.to_string(), (sha256.to_string(), doc.clone()));
         Ok(doc)
     }
 

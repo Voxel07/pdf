@@ -70,14 +70,14 @@ pub async fn list_templates(pool: &SqlitePool, include_archived: bool) -> AppRes
     Ok(rows.into_iter().map(Template::from).collect())
 }
 
-async fn unique_slug(pool: &SqlitePool, base: &str, exclude_id: Option<&str>) -> AppResult<String> {
+async fn unique_slug(conn: &mut SqliteConnection, base: &str, exclude_id: Option<&str>) -> AppResult<String> {
     let base = slugify(base);
     let mut slug = base.clone();
     let mut i = 2;
     loop {
         let taken: Option<(String,)> = sqlx::query_as("SELECT id FROM templates WHERE slug = ?")
             .bind(&slug)
-            .fetch_optional(pool)
+            .fetch_optional(&mut *conn)
             .await?;
         match taken {
             Some((id,)) if Some(id.as_str()) != exclude_id => {
@@ -103,14 +103,23 @@ pub async fn create_template(
         return Err(AppError::bad_request("PDF has no pages"));
     }
     let id = new_id();
-    let slug = unique_slug(&state.pool, name, None).await?;
-    tokio::fs::write(state.template_pdf_path(&id), pdf_bytes).await?;
+    let slug = {
+        let mut conn = state.pool.acquire().await?;
+        unique_slug(&mut conn, name, None).await?
+    };
     let sections = if sections.is_empty() {
         vec![Section { id: 0, name: "Main".into(), required: true }]
     } else {
         sections
     };
     let ts = now();
+    validate_template(&Template {
+        id: id.clone(), slug: slug.clone(), name: name.into(), description: String::new(),
+        category: TemplateCategory::Standard, validity_days: None, page_count: pages as i64,
+        pdf_sha256: sha256_hex(pdf_bytes), fields: fields.clone(), sections: sections.clone(),
+        source: source.clone(), archived: false, created_at: ts.clone(), updated_at: ts.clone(),
+    })?;
+    tokio::fs::write(state.template_pdf_path(&id), pdf_bytes).await?;
     sqlx::query(
         "INSERT INTO templates (id, slug, name, description, validity_days, page_count, pdf_sha256, fields, sections, source, created_at, updated_at)
          VALUES (?, ?, ?, '', NULL, ?, ?, ?, ?, ?, ?, ?)",
@@ -156,7 +165,9 @@ mod double_option {
 }
 
 pub async fn update_template(state: &AppState, id: &str, up: TemplateUpdate) -> AppResult<Template> {
-    let mut t = get_template(&state.pool, id).await?;
+    let mut tx = begin_write(&state.pool).await?;
+    let original = get_template(&mut *tx, id).await?;
+    let mut t = original.clone();
     if let Some(name) = up.name {
         if name.trim().is_empty() {
             return Err(AppError::bad_request("name must not be empty"));
@@ -164,13 +175,14 @@ pub async fn update_template(state: &AppState, id: &str, up: TemplateUpdate) -> 
         t.name = name.trim().to_string();
     }
     if let Some(slug) = up.slug {
-        t.slug = unique_slug(&state.pool, &slug, Some(&t.id)).await?;
+        t.slug = unique_slug(&mut tx, &slug, Some(&t.id)).await?;
     }
     if let Some(d) = up.description {
         t.description = d;
     }
     if let Some(v) = up.validity_days {
-        t.validity_days = v.filter(|d| *d > 0);
+        validate_validity_days(v)?;
+        t.validity_days = v;
     }
     if let Some(sections) = up.sections {
         t.sections = sections;
@@ -183,6 +195,23 @@ pub async fn update_template(state: &AppState, id: &str, up: TemplateUpdate) -> 
     }
     // the saved template is checked as a whole: changing only the sections must not leave
     // fields pointing at a removed section
+    let signed: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM submissions s WHERE s.template_id = ? AND
+         (s.status = 'completed' OR EXISTS(SELECT 1 FROM rounds r WHERE r.submission_id = s.id)
+          OR EXISTS(SELECT 1 FROM field_values v WHERE v.submission_id = s.id)))"
+    ).bind(&t.id).fetch_one(&mut *tx).await?;
+    if signed {
+        // New fields belong in new sections: changing membership of an existing section
+        // changes what its stored signing round says was signed.
+        let changed = original.fields.iter().any(|f| !t.fields.contains(f))
+            || original.sections.iter().any(|sec| {
+                !t.sections.contains(sec) || original.fields.iter().filter(|f| f.section == sec.id).map(|f| &f.id).collect::<BTreeSet<_>>()
+                    != t.fields.iter().filter(|f| f.section == sec.id).map(|f| &f.id).collect::<BTreeSet<_>>()
+            });
+        if changed {
+            return Err(AppError::conflict("template_signed", "This template has signed documents. Duplicate the template to change existing fields or sections."));
+        }
+    }
     validate_template(&t)?;
     sqlx::query(
         "UPDATE templates SET name=?, slug=?, description=?, category=COALESCE(?, category), validity_days=?, fields=?, sections=?, archived=?, updated_at=? WHERE id=?",
@@ -197,15 +226,27 @@ pub async fn update_template(state: &AppState, id: &str, up: TemplateUpdate) -> 
     .bind(t.archived)
     .bind(now())
     .bind(&t.id)
-    .execute(&state.pool)
+    .execute(&mut *tx)
     .await?;
+    tx.commit().await?;
     get_template(&state.pool, &t.id).await
+}
+
+pub fn validate_validity_days(days: Option<i64>) -> AppResult<()> {
+    if days.is_some_and(|d| !(1..=36500).contains(&d)) {
+        return Err(AppError::bad_request("validity_days must be between 1 and 36500, or null"));
+    }
+    Ok(())
 }
 
 pub const AUTOFILL_KINDS: [&str; 3] = ["person_name", "today", "discord_id"];
 
 /// Checks sections, fields, autofill settings and geometry of a template as it will be saved.
 fn validate_template(t: &Template) -> AppResult<()> {
+    validate_validity_days(t.validity_days)?;
+    if t.name.trim().is_empty() {
+        return Err(AppError::bad_request("name must not be empty"));
+    }
     let bad = |m: String| Err(AppError::bad_request(m));
     if t.sections.is_empty() {
         return bad("a template needs at least one section".into());
@@ -281,6 +322,7 @@ fn validate_template(t: &Template) -> AppResult<()> {
 /// validity and category. Documents, general links and import origin are omitted.
 pub async fn duplicate_template(state: &AppState, id: &str, name: Option<&str>) -> AppResult<Template> {
     let src = get_template(&state.pool, id).await?;
+    validate_validity_days(src.validity_days)?;
     let name = name.map(str::trim).filter(|n| !n.is_empty()).map(String::from).unwrap_or_else(|| format!("{} (copy)", src.name));
     let pdf_bytes = template_pdf(state, &src.id).await?;
     let fields: Vec<Field> = src.fields.iter().cloned().map(|f| Field { source_ref: None, ..f }).collect();
@@ -484,10 +526,10 @@ pub async fn link_discord_accounts(
 }
 
 /// All persons whose name matches (normalized) the given name, through the indexed `name_key`.
-pub async fn persons_by_name(pool: &SqlitePool, name: &str) -> AppResult<Vec<Person>> {
+pub async fn persons_by_name<'e>(ex: impl SqliteExecutor<'e>, name: &str) -> AppResult<Vec<Person>> {
     Ok(sqlx::query_as("SELECT * FROM persons WHERE name_key = ? ORDER BY created_at, id")
         .bind(normalize_name(name))
-        .fetch_all(pool)
+        .fetch_all(ex)
         .await?)
 }
 
@@ -503,13 +545,13 @@ pub enum Identified {
 /// required and must match the one on file, so knowing a member's name is not enough to sign
 /// as them, and the answer to a request without one does not reveal whether the name exists.
 /// A registered namesake without a ZIP code on file cannot be told apart, so staff help.
-pub async fn identify_by_name(pool: &SqlitePool, name: &str, zip: Option<&str>) -> AppResult<Identified> {
+pub async fn identify_by_name<'e>(ex: impl SqliteExecutor<'e>, name: &str, zip: Option<&str>) -> AppResult<Identified> {
     let name = validate_person_name(name)?;
     if name.split_whitespace().count() < 2 {
         return Err(AppError::bad_request("please enter your first and last name"));
     }
     let Some(zip) = normalize_zip(zip)? else { return Ok(Identified::NeedZip) };
-    let candidates = persons_by_name(pool, &name).await?;
+    let candidates = persons_by_name(ex, &name).await?;
     let any_without_zip = candidates.iter().any(|p| p.zip.is_none());
     let mut hits: Vec<Person> = candidates.into_iter().filter(|p| p.zip.as_deref() == Some(zip.as_str())).collect();
     match hits.len() {
@@ -521,6 +563,27 @@ pub async fn identify_by_name(pool: &SqlitePool, name: &str, zip: Option<&str>) 
         0 => Ok(Identified::New(name, zip)),
         _ => Err(AppError::conflict("ambiguous", "we could not identify you unambiguously - please contact the staff")),
     }
+}
+
+/// Resolve and create under the same write lock, including the final lookup. The callback
+/// applies the QR creation limit only if this request actually needs a new person.
+pub async fn identify_or_create_person(
+    pool: &SqlitePool, name: &str, zip: Option<&str>, before_create: impl FnOnce() -> AppResult<()>,
+) -> AppResult<Identified> {
+    let mut tx = begin_write(pool).await?;
+    let identified = match identify_by_name(&mut *tx, name, zip).await? {
+        Identified::New(name, zip) => {
+            before_create()?;
+            let id = new_id();
+            sqlx::query("INSERT INTO persons (id, name, zip, created_at, name_key) VALUES (?, ?, ?, ?, ?)")
+                .bind(&id).bind(&name).bind(zip).bind(now()).bind(normalize_name(&name))
+                .execute(&mut *tx).await?;
+            Identified::Person(get_person(&mut *tx, &id).await?)
+        }
+        other => other,
+    };
+    tx.commit().await?;
+    Ok(identified)
 }
 
 // ---------------------------------------------------------------------------------------
@@ -562,7 +625,10 @@ fn submission_validity(validity_days: Option<i64>, s: &Submission) -> Validity {
     let completed = s.completed_at.as_deref().and_then(parse_ts);
     match (validity_days, completed) {
         (Some(days), Some(c)) => {
-            let until = c + Duration::days(days);
+            let Some(until) = Duration::try_days(days).and_then(|d| c.checked_add_signed(d)) else {
+                // Corrupt/legacy stored values must neither panic nor grant perpetual validity.
+                return Validity { valid: false, valid_until: None, expired: true };
+            };
             let expired = until <= Utc::now();
             Validity { valid: !expired, valid_until: Some(until.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)), expired }
         }
@@ -630,6 +696,12 @@ pub async fn load_values<'e>(ex: impl SqliteExecutor<'e>, submission_id: &str) -
         .bind(submission_id)
         .fetch_all(ex)
         .await?)
+}
+
+/// Section checks need field ids, never the signature BLOBs or text values.
+pub async fn load_value_metadata<'e>(ex: impl SqliteExecutor<'e>, submission_id: &str) -> AppResult<Vec<FieldValue>> {
+    Ok(sqlx::query_as("SELECT field_id, '' AS value, NULL AS image, round_id FROM field_values WHERE submission_id = ?")
+        .bind(submission_id).fetch_all(ex).await?)
 }
 
 pub async fn load_rounds<'e>(ex: impl SqliteExecutor<'e>, submission_id: &str) -> AppResult<Vec<Round>> {
@@ -777,7 +849,7 @@ pub async fn submit_round(
     ctx: SubmitContext<'_>,
 ) -> AppResult<(Submission, bool)> {
     let pool = &state.pool;
-    let values = load_values(pool, &sub.id).await?;
+    let values = load_value_metadata(pool, &sub.id).await?;
     let rounds = load_rounds(pool, &sub.id).await?;
     let done = done_sections(t, &values, &rounds);
 
@@ -856,7 +928,7 @@ pub async fn submit_round(
             return Err(AppError::new(axum::http::StatusCode::UNAUTHORIZED, "session_expired", "session expired - please enter your name again"));
         }
     }
-    let values = load_values(&mut *tx, &cur.id).await?;
+    let values = load_value_metadata(&mut *tx, &cur.id).await?;
     let rounds = load_rounds(&mut *tx, &cur.id).await?;
     let current_template = get_template(&mut *tx, &cur.template_id).await?;
     if current_template.fields != t.fields || current_template.sections != t.sections {
@@ -1046,8 +1118,11 @@ pub async fn render_submission_for(state: &AppState, sub: &Submission, t: &Templ
         None
     };
     let bytes = state.blocking(move || pdf::render(&template_doc, &items, audit.as_deref())).await??;
-    let date = sub.completed_at.as_deref().unwrap_or(&sub.created_at).get(..10).unwrap_or("").to_string();
-    let filename = format!("{}_{}_{}.pdf", date, safe_filename(&person.name), &sub.id[..8]);
+    let date = sub.completed_at.as_deref().unwrap_or(&sub.created_at);
+    let date = parse_ts(date).ok_or_else(|| AppError::bad_request("document has an invalid completion date"))?.format("%Y-%m-%d");
+    let suffix: String = sub.id.chars().take(8).collect();
+    let filename = format!("{}_{}_{}.pdf", date, safe_filename(&person.name), safe_filename(&suffix));
+    filename_component(&filename)?;
     Ok(Rendered { filename, bytes, person, accounts })
 }
 
@@ -1095,9 +1170,9 @@ pub async fn export_all_with(state: &AppState, dir: &Path, template: Option<&str
         let t = &templates[&s.template_id];
         match render_submission_for(state, &s, t).await {
             Ok(Rendered { filename: name, bytes, person, accounts }) => {
-                let sub_dir: PathBuf = dir.join(&t.slug);
+                let sub_dir: PathBuf = dir.join(filename_component(&t.slug)?);
                 tokio::fs::create_dir_all(&sub_dir).await?;
-                tokio::fs::write(sub_dir.join(&name), bytes).await?;
+                tokio::fs::write(sub_dir.join(filename_component(&name)?), bytes).await?;
                 report.written += 1;
                 let ids: Vec<String> = accounts.into_iter().map(|a| a.discord_id).collect();
                 let v = validity(t, &s);
@@ -1133,22 +1208,19 @@ fn csv_escape(s: &str) -> String {
 /// archive is packed. Documents that could not be rendered are listed in `FAILED.txt`
 /// inside the archive and in the returned report.
 pub async fn export_zip_with(state: &AppState, template: Option<&str>, progress: ExportProgress<'_>) -> AppResult<(TempFile, ExportReport)> {
-    let tmp = std::env::temp_dir().join(format!("pdfsign-export-{}", random_token(10)));
-    let report = match export_all_with(state, &tmp, template, progress).await {
-        Ok(r) => r,
-        Err(e) => {
-            let _ = tokio::fs::remove_dir_all(&tmp).await;
-            return Err(e);
-        }
-    };
+    let staging = crate::backup::PrivateDir::create(&std::env::temp_dir(), &crate::export_job::staging_purpose(state))?;
+    let tmp = staging.0.clone();
+    let report = export_all_with(state, &tmp, template, progress).await?;
     if !report.failed.is_empty() {
         let text = format!("{} document(s) could not be rendered and are missing from this archive:\n{}\n", report.failed.len(), report.failed.join("\n"));
         tokio::fs::write(tmp.join("FAILED.txt"), text).await?;
     }
-    let archive = TempFile(tmp.with_extension("zip"));
-    let (src, dst) = (tmp.clone(), archive.0.clone());
-    let packed = tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
-        let mut zw = zip::ZipWriter::new(std::io::BufWriter::new(std::fs::File::create(&dst)?));
+    let (src, dst) = (tmp.clone(), tmp.with_extension("zip"));
+    let packed = tokio::task::spawn_blocking(move || -> anyhow::Result<TempFile> {
+        let _staging = staging;
+        let file = crate::backup::private_file(&dst)?;
+        let archive = TempFile(dst);
+        let mut zw = zip::ZipWriter::new(std::io::BufWriter::new(file));
         let opts = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated).large_file(true);
         for entry in walk(&src)? {
             let rel = entry.strip_prefix(&src)?.to_string_lossy().replace('\\', "/");
@@ -1156,13 +1228,11 @@ pub async fn export_zip_with(state: &AppState, template: Option<&str>, progress:
             std::io::copy(&mut std::fs::File::open(&entry)?, &mut zw)?;
         }
         std::io::Write::flush(&mut zw.finish()?)?;
-        Ok(())
+        Ok(archive)
     })
     .await
     .context("zip task");
-    let _ = tokio::fs::remove_dir_all(&tmp).await;
-    packed??;
-    Ok((archive, report))
+    Ok((packed??, report))
 }
 
 fn walk(dir: &Path) -> anyhow::Result<Vec<PathBuf>> {

@@ -9,8 +9,8 @@ use crate::service::*;
 use crate::state::{AppState, Config};
 use crate::util::*;
 
-struct Env {
-    st: AppState,
+pub(crate) struct Env {
+    pub(crate) st: AppState,
     root: PathBuf,
 }
 
@@ -20,7 +20,7 @@ impl Drop for Env {
     }
 }
 
-async fn env() -> Env {
+pub(crate) async fn env() -> Env {
     env_with_events(false).await
 }
 
@@ -1062,4 +1062,251 @@ fn ipv6_clients_share_a_rate_limit_per_64() {
     assert_eq!(rate_key("2001:db8:1:2:aaaa::1"), rate_key("2001:db8:1:2:bbbb::2"));
     assert_ne!(rate_key("2001:db8:1:2::1"), rate_key("2001:db8:1:3::1"));
     assert_eq!(rate_key("192.0.2.1"), "192.0.2.1");
+}
+
+#[tokio::test]
+async fn signed_templates_preserve_existing_fields_and_sections() {
+    use serde_json::json;
+    let e = env().await;
+    let st = &e.st;
+    let t = template(st, 1).await;
+    let p = create_person(&st.pool, "Anna Example", None, None).await.unwrap();
+    let (sub, _) = find_or_create_submission(&st.pool, &t, &p, false, None).await.unwrap();
+    let h = session(st, &sub).await;
+    sign(st, &sub, &t, &p, &h, &[("name", "Anna")]).await.unwrap();
+    // A revoked or partially signed record still protects the template.
+    revoke_submission(&st.pool, &sub.id).await.unwrap();
+    for (key, value) in [("page", json!(1)), ("x", json!(0.2)), ("y", json!(0.3)),
+        ("w", json!(0.4)), ("h", json!(0.05)), ("type", json!("signature")),
+        ("section", json!(1)), ("font_size", json!(20)), ("name", json!("Changed"))] {
+        let mut fields = json!(t.fields);
+        fields[0][key] = value;
+        let err = update_template(st, &t.id, serde_json::from_value(json!({"fields": fields})).unwrap()).await.unwrap_err();
+        assert_eq!(err.code, "template_signed", "{key}: {}", err.message);
+    }
+    let mut sections = t.sections.clone();
+    sections[0].required = false;
+    for change in [json!({"sections": sections}), json!({"fields": []}),
+        json!({"sections": [t.sections[0]], "fields": [t.fields[0]]})] {
+        assert_eq!(update_template(st, &t.id, serde_json::from_value(change).unwrap()).await.unwrap_err().code, "template_signed");
+    }
+    let mut fields = t.fields.clone();
+    fields.push(text_field("new", 0, 0.6));
+    assert_eq!(update_template(st, &t.id, serde_json::from_value(json!({"fields": fields})).unwrap()).await.unwrap_err().code, "template_signed");
+    // New sections/fields and document settings remain editable.
+    fields.last_mut().unwrap().section = 2;
+    let mut sections = t.sections.clone();
+    sections.push(Section { id: 2, name: "New row".into(), required: false });
+    let changed = update_template(st, &t.id, serde_json::from_value(json!({
+        "name": "Next year", "slug": "next-year", "description": "Updated", "validity_days": 365,
+        "category": "handout", "archived": true, "fields": fields, "sections": sections,
+    })).unwrap()).await.unwrap();
+    assert_eq!(changed.fields.len(), 3);
+    assert_eq!(changed.category, TemplateCategory::Handout);
+    let copy = duplicate_template(st, &t.id, None).await.unwrap();
+    let mut fields = copy.fields.clone();
+    fields[0].x = 0.2;
+    update_template(st, &copy.id, serde_json::from_value(json!({"fields": fields})).unwrap()).await.unwrap();
+}
+
+#[tokio::test]
+async fn creation_and_validity_are_validated_without_overflow() {
+    use serde_json::json;
+    let e = env().await;
+    let pdf = crate::pdf::tests::blank_pdf();
+    let mut bad = text_field("bad", 0, 0.1);
+    bad.page = 1;
+    assert!(create_template(&e.st, "Bad", &pdf, vec![bad], vec![], None).await.is_err());
+    assert_eq!(sqlx::query_scalar::<_, i64>("SELECT count(*) FROM templates").fetch_one(&e.st.pool).await.unwrap(), 0);
+    assert_eq!(std::fs::read_dir(e.st.cfg.data_dir.join("templates")).unwrap().count(), 0);
+    let t = template(&e.st, 0).await;
+    for days in [i64::MIN, -1, 0, 36501, i64::MAX] {
+        let err = update_template(&e.st, &t.id, serde_json::from_value(json!({"validity_days": days})).unwrap()).await.unwrap_err();
+        assert_eq!(err.status, axum::http::StatusCode::BAD_REQUEST);
+    }
+    for days in [json!(1), json!(36500), json!(null)] {
+        update_template(&e.st, &t.id, serde_json::from_value(json!({"validity_days": days})).unwrap()).await.unwrap();
+    }
+    let p = create_person(&e.st.pool, "Valid Person", None, None).await.unwrap();
+    let (mut sub, _) = find_or_create_submission(&e.st.pool, &t, &p, false, None).await.unwrap();
+    sub.status = "completed".into();
+    sub.completed_at = Some(now());
+    let mut corrupt = t.clone();
+    for days in [i64::MIN, i64::MAX] {
+        corrupt.validity_days = Some(days);
+        assert!(!validity(&corrupt, &sub).valid);
+    }
+    sqlx::query("UPDATE templates SET validity_days = ? WHERE id = ?").bind(i64::MAX).bind(&t.id).execute(&e.st.pool).await.unwrap();
+    assert!(duplicate_template(&e.st, &t.id, None).await.is_err());
+}
+
+#[tokio::test]
+async fn concurrent_qr_identification_creates_one_person() {
+    let e = env().await;
+    let mut requests = Vec::new();
+    let creates = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    for _ in 0..16 {
+        let pool = e.st.pool.clone();
+        let creates = creates.clone();
+        requests.push(tokio::spawn(async move {
+            match identify_or_create_person(&pool, "Anna Example", Some("12 345"), || {
+                creates.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                Ok(())
+            }).await.unwrap() {
+                Identified::Person(p) => p.id,
+                _ => panic!("expected a person"),
+            }
+        }));
+    }
+    let mut ids = std::collections::BTreeSet::new();
+    for request in requests { ids.insert(request.await.unwrap()); }
+    assert_eq!(ids.len(), 1);
+    assert_eq!(creates.load(std::sync::atomic::Ordering::Relaxed), 1);
+    assert_eq!(sqlx::query_scalar::<_, i64>("SELECT count(*) FROM persons").fetch_one(&e.st.pool).await.unwrap(), 1);
+}
+
+#[tokio::test]
+async fn api_responses_are_never_cached_even_for_errors_or_missing_sessions() {
+    let e = env().await;
+    let staff = login_session(&e.st, "staff").await;
+    let (base, server) = http_app(e.st.clone()).await;
+    let client = reqwest::Client::new();
+    for path in ["/api/admin/me", "/api/public/s/invalid", "/api/v1/templates", "/api/does-not-exist"] {
+        for auth in [false, true] {
+            let mut request = client.get(format!("{base}{path}"));
+            if auth { request = request.header("cookie", &staff).header("X-Session", "a-session"); }
+            let response = request.send().await.unwrap();
+            assert_eq!(response.headers().get("cache-control").unwrap(), "no-store", "{path}");
+            assert!(response.headers().get_all("vary").iter().any(|v| v.to_str().unwrap().split(',').any(|v| v.trim().eq_ignore_ascii_case("x-session"))));
+        }
+    }
+    server.abort();
+}
+
+#[test]
+fn filenames_are_single_components_on_all_platforms() {
+    for bad in ["", ".", "..", "/tmp/evil/", "../evil.pdf", "a/b", "a\\b", "C:evil", "a\0b", "a\nb"] {
+        assert!(filename_component(bad).is_err(), "{bad:?}");
+    }
+    for good in ["2026-12-10_Anna_123.pdf", "äöü.pdf", "form-2026"] {
+        assert_eq!(filename_component(good).unwrap(), good);
+    }
+}
+
+#[tokio::test]
+async fn corrupted_export_dates_and_slugs_cannot_escape_the_export_root() {
+    let e = env().await;
+    let t = template(&e.st, 0).await;
+    let p = create_person(&e.st.pool, "Anna Example", None, None).await.unwrap();
+    let (sub, _) = find_or_create_submission(&e.st.pool, &t, &p, false, None).await.unwrap();
+    let h = session(&e.st, &sub).await;
+    sign(&e.st, &sub, &t, &p, &h, &[("name", "Anna")]).await.unwrap();
+    for date in ["/tmp/evil/", "🥨🥨🥨🥨"] {
+        sqlx::query("UPDATE submissions SET completed_at = ? WHERE id = ?").bind(date).bind(&sub.id).execute(&e.st.pool).await.unwrap();
+        let report = export_all(&e.st, &e.root.join("export"), None).await.unwrap();
+        assert_eq!(report.written, 0);
+        assert_eq!(report.failed.len(), 1);
+    }
+    sqlx::query("UPDATE submissions SET completed_at = ? WHERE id = ?").bind(now()).bind(&sub.id).execute(&e.st.pool).await.unwrap();
+    sqlx::query("UPDATE templates SET slug = '../escaped' WHERE id = ?").bind(&t.id).execute(&e.st.pool).await.unwrap();
+    assert!(export_all(&e.st, &e.root.join("export"), None).await.is_err());
+    assert!(!e.root.join("escaped").exists());
+}
+
+#[tokio::test]
+async fn zip_exports_use_private_archives_and_clean_up_staging() {
+    let e = env().await;
+    let (archive, report) = export_zip_with(&e.st, None, &|_, _| {}).await.unwrap();
+    assert_eq!(report.written, 0);
+    #[cfg(unix)] {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(std::fs::metadata(&archive.0).unwrap().permissions().mode() & 0o777, 0o600);
+    }
+    let path = archive.0.clone();
+    assert!(!path.with_extension("").exists());
+    drop(archive);
+    assert!(!path.exists());
+}
+
+#[tokio::test]
+async fn restore_rejects_excess_entries_and_oversized_pdf_metadata_before_installing() {
+    use std::io::Write;
+    let e = env().await;
+    let current = e.st.cfg.data_dir.join("pdfsign.db");
+    let before = std::fs::read(&current).unwrap();
+    let many = e.root.join("too-many.zip");
+    {
+        let mut zip = zip::ZipWriter::new(std::fs::File::create(&many).unwrap());
+        for n in 0..=crate::backup::RESTORE_MAX_ENTRIES {
+            zip.start_file(format!("ignored-{n}"), zip::write::SimpleFileOptions::default()).unwrap();
+        }
+        zip.finish().unwrap();
+    }
+    let err = crate::backup::restore(&many, &e.st.cfg.data_dir, None, false, true).await.err().unwrap();
+    assert!(err.to_string().contains("too many entries"), "{err:#}");
+    let oversized = e.root.join("oversized.zip");
+    let pdf_name = format!("templates/{}.pdf", new_id());
+    {
+        let mut zip = zip::ZipWriter::new(std::fs::File::create(&oversized).unwrap());
+        for (name, data) in [("pdfsign.db", &b"fake db"[..]), ("manifest.json", &br#"{"format": 2}"#[..]), (&pdf_name, &b"x"[..])] {
+            zip.start_file(name, zip::write::SimpleFileOptions::default()).unwrap();
+            zip.write_all(data).unwrap();
+        }
+        zip.finish().unwrap();
+    }
+    let mut bytes = std::fs::read(&oversized).unwrap();
+    for i in 0..bytes.len() - 46 - pdf_name.len() {
+        if &bytes[i..i+4] == b"PK\x01\x02" && &bytes[i+46..i+46+pdf_name.len()] == pdf_name.as_bytes() {
+            bytes[i+24..i+28].copy_from_slice(&((crate::backup::RESTORE_PDF_MAX_BYTES + 1) as u32).to_le_bytes());
+            break;
+        }
+    }
+    std::fs::write(&oversized, bytes).unwrap();
+    let err = crate::backup::restore(&oversized, &e.st.cfg.data_dir, None, false, true).await.err().unwrap();
+    assert!(format!("{err:#}").contains("size limit"), "{err:#}");
+    assert_eq!(std::fs::read(current).unwrap(), before);
+}
+
+#[tokio::test]
+async fn stored_templates_above_new_pdf_limits_still_render_and_export() {
+    let e = env().await;
+    let t = template(&e.st, 0).await;
+    let p = create_person(&e.st.pool, "Historical Signer", None, None).await.unwrap();
+    let (sub, _) = find_or_create_submission(&e.st.pool, &t, &p, false, None).await.unwrap();
+    let h = session(&e.st, &sub).await;
+    let sub = sign(&e.st, &sub, &t, &p, &h, &[("name", "Historical")]).await.unwrap();
+    // Fixture representing a template accepted before upload/page policy was tightened.
+    let bytes = crate::pdf::tests::many_page_pdf(crate::pdf::MAX_PDF_PAGES + 1);
+    assert!(crate::pdf::page_count(&bytes).is_err());
+    std::fs::write(e.st.template_pdf_path(&t.id), &bytes).unwrap();
+    sqlx::query("UPDATE templates SET page_count = ?, pdf_sha256 = ? WHERE id = ?")
+        .bind((crate::pdf::MAX_PDF_PAGES + 1) as i64).bind(sha256_hex(&bytes)).bind(&t.id).execute(&e.st.pool).await.unwrap();
+    let (_, rendered) = render_submission(&e.st, &sub).await.unwrap();
+    assert_eq!(crate::pdf::load(&rendered).unwrap().get_pages().len(), crate::pdf::MAX_PDF_PAGES + 2);
+    let report = export_all(&e.st, &e.root.join("historical-export"), None).await.unwrap();
+    assert_eq!(report.written, 1);
+    assert!(report.failed.is_empty());
+    assert_eq!(get_submission(&e.st.pool, &sub.id).await.unwrap().status, sub.status);
+}
+
+#[tokio::test]
+async fn section_completion_metadata_omits_signature_blobs() {
+    use base64::Engine;
+    let e = env().await;
+    let signature = Field { kind: FieldKind::Signature, ..text_field("signature", 0, 0.1) };
+    let t = create_template(&e.st, "Signature", &crate::pdf::tests::blank_pdf(), vec![signature], vec![], None).await.unwrap();
+    let p = create_person(&e.st.pool, "Signature Signer", None, None).await.unwrap();
+    let (sub, _) = find_or_create_submission(&e.st.pool, &t, &p, false, None).await.unwrap();
+    let mut png = Vec::new();
+    image::RgbaImage::from_pixel(20, 10, image::Rgba([0, 0, 0, 255]))
+        .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
+    let data = format!("data:image/png;base64,{}", base64::engine::general_purpose::STANDARD.encode(png));
+    let h = session(&e.st, &sub).await;
+    sign(&e.st, &sub, &t, &p, &h, &[("signature", &data)]).await.unwrap();
+    let values = load_values(&e.st.pool, &sub.id).await.unwrap();
+    let metadata = load_value_metadata(&e.st.pool, &sub.id).await.unwrap();
+    let rounds = load_rounds(&e.st.pool, &sub.id).await.unwrap();
+    assert!(values[0].image.is_some());
+    assert!(metadata.iter().all(|v| v.image.is_none() && v.value.is_empty()));
+    assert_eq!(done_sections(&t, &values, &rounds), done_sections(&t, &metadata, &rounds));
 }

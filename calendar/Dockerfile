@@ -5,7 +5,11 @@ RUN bun install --frozen-lockfile
 COPY . .
 RUN bun run build
 
-FROM oven/bun:1.4.5-slim
+FROM oven/bun:1.4.5-slim AS runtime
+# Apply Debian security updates published after the base image. CI rebuilds this stage uncached.
+RUN apt-get update \
+ && DEBIAN_FRONTEND=noninteractive apt-get upgrade -y --no-install-recommends \
+ && rm -rf /var/lib/apt/lists/*
 ARG VERSION=dev
 LABEL org.opencontainers.image.title="pdfsign-calendar" org.opencontainers.image.version="${VERSION}"
 WORKDIR /app

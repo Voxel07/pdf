@@ -1,6 +1,7 @@
 <script lang="ts">
-  import { admin, adminFetch, randomId, type Field, type FieldKind, type Section, type Template } from '../../lib/api';
-  import { loadPdf, type PdfDoc } from '../../lib/pdf';
+  import { tick } from 'svelte';
+  import { admin, adminFetch, ApiError, randomId, type Field, type FieldKind, type Section, type Template } from '../../lib/api';
+  import { openPdf, type PdfDoc } from '../../lib/pdf';
   import { navigate } from '../../lib/router.svelte';
   import { isAdmin } from '../../lib/session.svelte';
   import PdfViewer from '../../lib/PdfViewer.svelte';
@@ -18,6 +19,38 @@
   let saving = $state(false);
   let msg = $state('');
   let error = $state('');
+  let layoutLocked = $state(false);
+  let savedLayout = $state<{ fields: Field[]; sections: Section[] }>({ fields: [], sections: [] });
+  let duplicating = $state(false);
+  const fieldLocked = (f: Field) => layoutLocked && savedLayout.fields.some((old) => old.id === f.id);
+  const sectionLocked = (sid: number) => layoutLocked && savedLayout.sections.some((old) => old.id === sid);
+
+  function rememberLayout(template: Template) {
+    savedLayout = structuredClone({ fields: $state.snapshot(template.fields), sections: $state.snapshot(template.sections) });
+  }
+
+  function restoreSignedLayout() {
+    if (!t) return;
+    const newSections = t.sections.filter((s) => !savedLayout.sections.some((old) => old.id === s.id));
+    const newFields = t.fields.filter((f) => newSections.some((s) => s.id === f.section) && !savedLayout.fields.some((old) => old.id === f.id));
+    t.fields = [...structuredClone($state.snapshot(savedLayout.fields)), ...newFields];
+    t.sections = [...structuredClone($state.snapshot(savedLayout.sections)), ...newSections];
+    error = '';
+    selected = null;
+    currentSection = newSections[0]?.id ?? t.sections[0].id;
+    touch();
+  }
+
+  async function duplicateLockedTemplate() {
+    if (!t || duplicating) return;
+    duplicating = true;
+    try {
+      const copy = await admin.duplicateTemplate(id, `${t.name} (copy)`);
+      dirty = false;
+      navigate(`/admin/templates/${copy.id}`);
+    } catch (e) { error = e instanceof Error ? e.message : String(e); }
+    finally { duplicating = false; }
+  }
   let repeatCount = $state<Record<number, number>>({});
   let repeatOffset = $state<Record<number, number>>({});
 
@@ -30,12 +63,32 @@
   ];
   const kindInfo = (k: FieldKind) => KINDS.find((x) => x.kind === k)!;
 
-  async function load() {
-    t = await admin.get<Template>(`/templates/${id}`);
-    currentSection = t.sections[0]?.id ?? 0;
-    doc = await loadPdf(`/api/admin/templates/${id}/pdf`);
-  }
-  load().catch((e) => (error = String(e)));
+  $effect(() => {
+    const templateId = id;
+    const abort = new AbortController();
+    let task: Awaited<ReturnType<typeof openPdf>> | null = null;
+    let closed = false;
+    doc = null;
+    t = null;
+    error = '';
+    (async () => {
+      const template = await admin.get<Template>(`/templates/${templateId}`);
+      if (closed) return;
+      t = template;
+      rememberLayout(template);
+      layoutLocked = false;
+      currentSection = template.sections[0]?.id ?? 0;
+      task = await openPdf(`/api/admin/templates/${templateId}/pdf`, {}, abort.signal);
+      if (closed) { await task.destroy(); return; }
+      const loaded = await task.promise;
+      if (!closed) doc = loaded;
+    })().catch((e) => { if (!closed) error = String(e); });
+    return () => {
+      closed = true;
+      abort.abort();
+      void task?.destroy().catch(() => {});
+    };
+  });
 
   const sel = $derived(t?.fields.find((f) => f.id === selected) ?? null);
 
@@ -67,7 +120,7 @@
   const clamp = (v: number, lo = 0, hi = 1) => Math.max(lo, Math.min(hi, v));
 
   function layerDown(e: PointerEvent, page: number) {
-    if (e.button !== 0 || !t) return;
+    if (e.button !== 0 || !t || sectionLocked(currentSection)) return;
     const layer = e.currentTarget as HTMLElement;
     const p = rel(e, layer);
     const info = kindInfo(tool);
@@ -94,6 +147,8 @@
   function fieldDown(e: PointerEvent, f: Field, mode: 'move' | 'resize') {
     if (e.button !== 0) return;
     e.stopPropagation();
+    selected = f.id;
+    if (fieldLocked(f)) return;
     const layer = (e.currentTarget as HTMLElement).closest('.layer') as HTMLElement;
     const p = rel(e, layer);
     selected = f.id;
@@ -140,13 +195,14 @@
   // Field / section operations
 
   function removeField(fid: string) {
-    if (!t) return;
+    if (!t || t.fields.some((f) => f.id === fid && fieldLocked(f))) return;
     t.fields = t.fields.filter((f) => f.id !== fid);
     if (selected === fid) selected = null;
     touch();
   }
 
   function duplicateField(f: Field) {
+    if (fieldLocked(f) || sectionLocked(f.section)) return;
     const c: Field = { ...$state.snapshot(f), id: randomId(), name: uniqueName(f.name), y: clamp(f.y + f.h + 0.005, 0, 1 - f.h) };
     t!.fields.push(c);
     selected = c.id;
@@ -161,6 +217,7 @@
   }
 
   function removeSection(s: Section) {
+    if (sectionLocked(s.id)) return;
     const n = t!.fields.filter((f) => f.section === s.id).length;
     if (t!.sections.length <= 1) return alert('A template needs at least one section.');
     if (n && !confirm(`Delete section "${s.name}" and its ${n} field(s)?`)) return;
@@ -183,6 +240,7 @@
 
   /** Copies a section's fields n times, shifted down — e.g. rows of an equipment list. */
   function repeatSection(s: Section) {
+    if (sectionLocked(s.id)) return;
     const fs = t!.fields.filter((f) => f.section === s.id);
     if (!fs.length) return alert('Add fields to this section first.');
     const n = repeatCount[s.id] ?? 1;
@@ -218,9 +276,17 @@
         sections: t.sections,
         fields: t.fields,
       });
+      rememberLayout(t);
       dirty = false;
       msg = 'Saved';
     } catch (e) {
+      if (e instanceof ApiError && e.status === 409 && e.code === 'template_signed') {
+        layoutLocked = true;
+        await tick();
+        const notice = document.getElementById('layout-lock-notice');
+        notice?.focus({ preventScroll: true });
+        notice?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      }
       error = e instanceof Error ? e.message : String(e);
     } finally {
       saving = false;
@@ -240,7 +306,7 @@
     const name = prompt('Name of the new template', `${t.name} (copy)`);
     if (name === null) return;
     try {
-      const c = await admin.post<Template>(`/templates/${id}/duplicate`, { name });
+      const c = await admin.duplicateTemplate(id, name);
       navigate(`/admin/templates/${c.id}`);
     } catch (e) {
       error = e instanceof Error ? e.message : String(e);
@@ -279,6 +345,7 @@
       return;
     }
     if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || !sel) return;
+    if (fieldLocked(sel)) { if (e.key === 'Escape') selected = null; return; }
     const step = e.shiftKey ? 0.01 : 0.002;
     if (e.key === 'Delete' || e.key === 'Backspace') removeField(sel.id);
     else if (e.key === 'ArrowLeft') sel.x = clamp(sel.x - step);
@@ -308,7 +375,7 @@
     {/each}
     <span class="muted small">into</span>
     <select bind:value={currentSection} style="width:auto">
-      {#each t.sections as s}<option value={s.id}>{s.name}</option>{/each}
+      {#each t.sections as s}<option value={s.id} disabled={sectionLocked(s.id)}>{s.name}{sectionLocked(s.id) ? ' (locked)' : ''}</option>{/each}
     </select>
     <span class="spacer"></span>
     {#if msg}<span class="badge completed">{msg}</span>{/if}
@@ -316,7 +383,19 @@
     <button class="small" onclick={preview}>Preview PDF</button>
     <button class="primary small" onclick={save} disabled={saving}>{saving ? 'Saving…' : 'Save'}</button>
   </div>
-  {#if error}<div class="error">{error}</div>{/if}
+  {#if error}<div class="error" role="alert">{error}</div>{/if}
+  {#if layoutLocked}
+    <div id="layout-lock-notice" class="card lock-notice" role="status" tabindex="-1">
+      <h3>Existing fields and sections are locked</h3>
+      <p>This template has signed documents. Duplicate the template to change existing fields or sections, including their names. You can add new fields inside new sections.</p>
+      <p class="small muted">A duplicate starts from the saved template. Restore the signed layout to remove rejected edits and keep any new sections and their fields.</p>
+      <div class="row">
+        <button class="primary" onclick={duplicateLockedTemplate} disabled={duplicating}>{duplicating ? 'Duplicating…' : 'Duplicate template'}</button>
+        <button onclick={restoreSignedLayout}>Restore signed layout</button>
+        <button onclick={addSection}>Add new section</button>
+      </div>
+    </div>
+  {/if}
 
   <div class="editor">
     <div class="canvas-col">
@@ -335,6 +414,7 @@
                 <div
                   class="efield"
                   class:selected={selected === f.id}
+                  class:locked={fieldLocked(f)}
                   role="button"
                   tabindex="-1"
                   style="left:{f.x * 100}%;top:{f.y * 100}%;width:{f.w * 100}%;height:{f.h * 100}%;--c:{sectionColor(f.section)}"
@@ -355,6 +435,8 @@
     <div class="side">
       {#if sel}
         <div class="card">
+          {#if fieldLocked(sel)}<p class="small muted">🔒 Existing signed field. Duplicate the template to edit it.</p>{/if}
+          <fieldset disabled={fieldLocked(sel)}>
           <div class="row"><h3 class="grow" style="margin:0">Field</h3><button class="small ghost" onclick={() => (selected = null)}>✕</button></div>
           <div class="field" style="margin-top:10px"><label for="fn">Name (shown to signer, unique)</label><input id="fn" bind:value={sel.name} oninput={touch} /></div>
           <div class="grid2">
@@ -362,7 +444,7 @@
               <select id="ft" bind:value={sel.type} onchange={touch}>{#each KINDS as k}<option value={k.kind}>{k.label}</option>{/each}</select>
             </div>
             <div class="field"><label for="fs">Section</label>
-              <select id="fs" bind:value={sel.section} onchange={touch}>{#each t.sections as s}<option value={s.id}>{s.name}</option>{/each}</select>
+              <select id="fs" bind:value={sel.section} onchange={touch}>{#each t.sections as s}<option value={s.id} disabled={sectionLocked(s.id)}>{s.name}{sectionLocked(s.id) ? ' (locked)' : ''}</option>{/each}</select>
             </div>
           </div>
           <div class="row" style="margin-bottom:10px">
@@ -405,6 +487,7 @@
             <button class="small danger" onclick={() => removeField(sel!.id)}>Delete</button>
           </div>
           <p class="small muted" style="margin-top:8px">Arrow keys move (Shift = faster), Del removes, Ctrl+D duplicates.</p>
+          </fieldset>
         </div>
       {/if}
 
@@ -444,6 +527,8 @@
         <p class="small muted">Each section locks when signed. Required sections must be filled at the first signing.</p>
         {#each t.sections as s (s.id)}
           <div class="section" style="--c:{sectionColor(s.id)}">
+            {#if sectionLocked(s.id)}<span class="badge">🔒 Existing section</span>{/if}
+            <fieldset disabled={sectionLocked(s.id)}>
             <div class="row">
               <input class="grow" bind:value={s.name} oninput={touch} style="flex:1;width:auto" />
               <label class="inline small"><input type="checkbox" bind:checked={s.required} onchange={touch} /> req.</label>
@@ -459,6 +544,7 @@
                 <button class="small" onclick={() => repeatSection(s)}>Repeat</button>
               </div>
             </details>
+            </fieldset>
           </div>
         {/each}
       </div>
@@ -486,6 +572,10 @@
 {/if}
 
 <style>
+  fieldset { border: 0; padding: 0; margin: 0; min-width: 0; }
+  .lock-notice { margin-bottom: 14px; }
+  .efield.locked { cursor: default; border-style: dashed; }
+  .efield.locked .handle { display: none; }
   .toolbar { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; padding: 8px 12px; position: sticky; top: 52px; z-index: 10; margin-bottom: 12px; }
   .toolbar .title { margin: 0 10px; }
   .toolbar button.on { background: var(--accent-soft); border-color: var(--accent); color: var(--accent-text); }
@@ -504,5 +594,6 @@
   .section { border-left: 3px solid var(--c); padding: 6px 0 6px 10px; margin: 8px 0; }
   .flist { display: block; width: 100%; text-align: left; border: 0; padding: 4px 6px; background: transparent; font-weight: 400; justify-content: flex-start; }
   .flist.on { background: var(--accent-soft); }
+  @media (max-width: 1350px) { .toolbar { position: static; } .toolbar select { max-width: 100%; } .side { top: 70px; max-height: calc(100dvh - 82px); } }
   @media (max-width: 1000px) { .editor { grid-template-columns: 1fr; } .side { position: static; max-height: none; } }
 </style>

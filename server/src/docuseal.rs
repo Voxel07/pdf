@@ -553,7 +553,11 @@ async fn import_template(job: &Run<'_>, client: &Client, ds_id: i64, req: &Impor
         let mut pdfs = Vec::new();
         for d in &sorted {
             let url = d["url"].as_str().ok_or_else(|| anyhow!("document without url"))?;
-            pdfs.push(client.download(url, PDF_MAX_BYTES).await.map_err(upstream)?);
+            let bytes = client.download(url, PDF_MAX_BYTES).await.map_err(upstream)?;
+            if pdfs.iter().map(Vec::len).sum::<usize>() + bytes.len() > pdf::MAX_PDF_BYTES {
+                return Err(AppError::bad_request("template PDFs exceed 64 MiB in total"));
+            }
+            pdfs.push(bytes);
         }
         let (merged, offsets) = tokio::task::spawn_blocking(move || pdf::merge(&pdfs)).await.map_err(|e| anyhow!(e))??;
         let page_offset: HashMap<String, u32> = sorted
@@ -698,6 +702,13 @@ fn discord_id_of(sub: &Value) -> Option<String> {
     candidates.into_iter().flatten().find(|c| is_snowflake(c))
 }
 
+fn completion_dates(submitters: &[Value]) -> anyhow::Result<Vec<chrono::DateTime<chrono::Utc>>> {
+    submitters.iter().map(|s| {
+        s["completed_at"].as_str().and_then(parse_ts)
+            .ok_or_else(|| anyhow!("invalid completed_at timestamp"))
+    }).collect()
+}
+
 async fn import_submission(
     job: &Run<'_>,
     client: &Client,
@@ -708,6 +719,7 @@ async fn import_submission(
     req: &ImportRequest,
 ) -> AppResult<Outcome> {
     let state = job.state;
+    if req.save_originals { filename_component(&t.slug)?; }
     let source = client.source_key("submission", sid);
     let exists: Option<(String,)> = sqlx::query_as("SELECT id FROM submissions WHERE source = ?")
         .bind(&source)
@@ -731,6 +743,16 @@ async fn import_submission(
         }
         return Ok(Outcome::Incomplete);
     }
+    // Never preserve raw upstream timestamps in records or filenames. Skip malformed
+    // completions without recording a source id so a corrected upstream record can retry.
+    let completed = match completion_dates(&submitters) {
+        Ok(dates) => dates,
+        Err(e) => {
+            job.warn(format!("'{}', submission {sid}: {e}; skipped for now", t.name)).await;
+            return Ok(Outcome::Incomplete);
+        }
+    };
+    let completed_date = completed.iter().max().expect("nonempty submitters").to_owned();
     submitters.sort_by_key(|s| roles.iter().position(|(u, _)| Some(u.as_str()) == s["uuid"].as_str()).unwrap_or(usize::MAX));
     let primary = &submitters[0];
 
@@ -803,7 +825,8 @@ async fn import_submission(
             }
             let (text, image) = match ours[0].kind {
                 FieldKind::Signature => {
-                    let Some(url) = raw.as_str().filter(|u| !u.is_empty()) else { continue };
+                    let url = raw.as_str().filter(|u| !u.is_empty())
+                        .ok_or_else(|| AppError::bad_request(format!("missing signature image for '{fname}'")))?;
                     let bytes = if url.starts_with("data:") {
                         url.split_once(";base64,").and_then(|(_, d)| {
                             use base64::Engine;
@@ -812,13 +835,10 @@ async fn import_submission(
                     } else {
                         client.download(url, SIGNATURE_MAX_BYTES).await.ok()
                     };
-                    match bytes.and_then(|b| normalize_image(&b).ok()) {
-                        Some(png) => (String::new(), Some(png)),
-                        None => {
-                            job.warn(format!("'{}', submission {sid}: could not load the image for '{fname}'", t.name)).await;
-                            continue;
-                        }
-                    }
+                    let bytes = bytes.ok_or_else(|| AppError::bad_request(format!("could not download the signature image for '{fname}'")))?;
+                    let png = state.blocking(move || normalize_image(&bytes)).await?
+                        .map_err(|e| AppError::bad_request(format!("could not decode the signature image for '{fname}': {e}")))?;
+                    (String::new(), Some(png))
                 }
                 _ => {
                     let s = match raw {
@@ -843,12 +863,13 @@ async fn import_submission(
         }
     }
 
-    let completed_at = submitters
-        .iter()
-        .filter_map(|s| s["completed_at"].as_str())
-        .max()
-        .map(|s| parse_ts(s).map(|d| d.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)).unwrap_or_else(|| s.to_string()))
-        .unwrap_or_else(now);
+    // Missing required signatures also fail before any person/submission is committed.
+    for field in t.fields.iter().filter(|f| f.kind == FieldKind::Signature && f.required) {
+        if !values.iter().any(|(id, _, image, _)| id == &field.id && image.is_some()) {
+            return Err(AppError::bad_request(format!("required signature image missing for '{}'", field.name)));
+        }
+    }
+    let completed_at = completed_date.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
     let created_at = ds["created_at"].as_str().and_then(parse_ts).map(|d| d.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)).unwrap_or_else(now);
 
     // stage the originals before writing anything, so the record and its files describe the
@@ -876,7 +897,8 @@ async fn import_submission(
         for (n, u) in docs {
             match client.download(&u, PDF_MAX_BYTES).await {
                 Ok(bytes) => {
-                    let file = format!("{}_{}_{}_{}.pdf", &completed_at[..10.min(completed_at.len())], safe_filename(&person_name), sid, safe_filename(&n));
+                    let file = format!("{}_{}_{}_{}.pdf", completed_date.format("%Y-%m-%d"), safe_filename(&person_name), sid, safe_filename(&n));
+                    filename_component(&file)?;
                     originals.push((file, bytes));
                 }
                 Err(e) => job.warn(format!("'{}', submission {sid}: could not download '{n}': {e:#}", t.name)).await,
@@ -949,13 +971,13 @@ async fn import_submission(
     }
 
     if !originals.is_empty() {
-        let dir: PathBuf = state.cfg.export_dir.join("docuseal-originals").join(&t.slug);
+        let dir: PathBuf = state.cfg.export_dir.join("docuseal-originals").join(filename_component(&t.slug)?);
         // the submission is committed at this point; a file error must not report it as skipped
         let written = async {
             tokio::fs::create_dir_all(&dir).await?;
             let mut n = 0;
             for (file, bytes) in &originals {
-                tokio::fs::write(dir.join(file), bytes).await?;
+                tokio::fs::write(dir.join(filename_component(file).map_err(|e| std::io::Error::other(e.message))?), bytes).await?;
                 n += 1;
             }
             Ok::<usize, std::io::Error>(n)
@@ -967,4 +989,82 @@ async fn import_submission(
         }
     }
     Ok(Outcome::Imported)
+}
+
+#[cfg(test)]
+mod import_tests {
+    use super::*;
+    use axum::{routing::get, Json, Router};
+    use serde_json::json;
+    use std::sync::{Arc, Mutex};
+
+    #[test]
+    fn completion_dates_reject_path_prefixes_and_unicode_without_panicking() {
+        for date in ["/tmp/evil/", "🥨🥨🥨🥨", "2026-99-99", ""] {
+            assert!(completion_dates(&[json!({"completed_at": date})]).is_err());
+        }
+        let dates = completion_dates(&[json!({"completed_at": "2026-01-01T23:00:00-03:00"})]).unwrap();
+        assert_eq!(dates[0].format("%Y-%m-%d").to_string(), "2026-01-02");
+    }
+
+    #[tokio::test]
+    async fn failed_images_roll_back_and_retry_and_invalid_template_fields_are_job_errors() {
+        use base64::Engine;
+        let e = crate::tests::env().await;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let connection = Connection { base_url: format!("{origin}/api"), api_key: "test".into() };
+        let client = Client::with_trusted_origins(connection.clone(), &origin).unwrap();
+        let mut png = Vec::new();
+        image::RgbaImage::from_pixel(2, 2, image::Rgba([0, 0, 0, 255]))
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
+        let signature = format!("data:image/png;base64,{}", base64::engine::general_purpose::STANDARD.encode(png));
+        let upstream = Arc::new(Mutex::new(json!({"created_at": "2026-01-01T00:00:00Z", "submitters": [{
+            "uuid": "signer", "name": "Anna Example", "completed_at": "2026-01-01T00:00:00Z",
+            "values": [{"field": "Signature", "value": format!("{origin}/missing-image")}]
+        }]})));
+        let ds_template = Arc::new(Mutex::new(json!({"name": "Imported", "submitters": [{"uuid": "signer", "name": "Signer"}],
+            "documents": [{"uuid": "doc", "url": format!("{origin}/document.pdf")}],
+            "fields": [{"uuid": "sig", "submitter_uuid": "signer", "name": "Signature", "type": "signature", "required": true,
+                "areas": [{"attachment_uuid": "doc", "page": 0, "x": 0.1, "y": 0.1, "w": 0.3, "h": 0.1}]}]
+        })));
+        let app = Router::new()
+            .route("/api/submissions/7", get({ let body = upstream.clone(); move || { let value = body.lock().unwrap().clone(); async move { Json(value) } } }))
+            .route("/api/templates/{id}", get({ let body = ds_template.clone(); move || { let value = body.lock().unwrap().clone(); async move { Json(value) } } }))
+            .route("/api/submissions", get(|| async { Json(json!({"data": [{"id": 7}]})) }))
+            .route("/document.pdf", get(|| async { crate::pdf::tests::blank_pdf() }));
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let req = ImportRequest { connection, template_ids: vec![11], include_submissions: true, save_originals: false };
+        run(&e.st, &client, &req, "test").await;
+        assert_eq!(progress(&e.st).report.submissions_failed, 1);
+        assert!(progress(&e.st).report.warnings.iter().any(|w| w.contains("signature image")));
+        for query in ["SELECT count(*) FROM persons", "SELECT count(*) FROM submissions", "SELECT count(*) FROM rounds", "SELECT count(*) FROM field_values"] {
+            assert_eq!(sqlx::query_scalar::<_, i64>(query).fetch_one(&e.st.pool).await.unwrap(), 0);
+        }
+        // A bad encoded image is also a failure, and absent required signatures cannot
+        // silently produce completed submissions.
+        for value in [json!("data:image/png;base64,bm90LWFuLWltYWdl"), json!(null)] {
+            upstream.lock().unwrap()["submitters"][0]["values"][0]["value"] = value;
+            run(&e.st, &client, &req, "test").await;
+        }
+        assert_eq!(progress(&e.st).report.submissions_failed, 3);
+        upstream.lock().unwrap()["submitters"][0]["values"][0]["value"] = json!(signature);
+        upstream.lock().unwrap()["submitters"][0]["completed_at"] = json!("🥨🥨🥨🥨");
+        run(&e.st, &client, &req, "test").await;
+        assert!(progress(&e.st).report.warnings.iter().any(|w| w.contains("invalid completed_at")));
+        assert_eq!(sqlx::query_scalar::<_, i64>("SELECT count(*) FROM submissions").fetch_one(&e.st.pool).await.unwrap(), 0);
+        upstream.lock().unwrap()["submitters"][0]["completed_at"] = json!("2026-01-01T00:00:00Z");
+        run(&e.st, &client, &req, "test").await;
+        assert_eq!(progress(&e.st).report.submissions_imported, 1);
+        run(&e.st, &client, &req, "test").await;
+        assert_eq!(progress(&e.st).report.submissions_existing, 1);
+        assert_eq!(sqlx::query_scalar::<_, i64>("SELECT count(*) FROM submissions WHERE status = 'completed'").fetch_one(&e.st.pool).await.unwrap(), 1);
+        // Creation failures reach the job report; they create neither a record nor a PDF.
+        ds_template.lock().unwrap()["fields"][0]["areas"][0]["page"] = json!(99);
+        let invalid = ImportRequest { template_ids: vec![12], include_submissions: false, ..req };
+        run(&e.st, &client, &invalid, "test").await;
+        assert!(progress(&e.st).report.warnings.iter().any(|w| w.contains("non-existent page")));
+        assert_eq!(sqlx::query_scalar::<_, i64>("SELECT count(*) FROM templates").fetch_one(&e.st.pool).await.unwrap(), 1);
+        server.abort();
+    }
 }

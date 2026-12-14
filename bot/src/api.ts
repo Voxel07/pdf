@@ -6,6 +6,27 @@ export class ApiError extends Error {
   }
 }
 
+const maxConcurrentRequests = 4;
+let activeRequests = 0;
+
+/** Fail promptly under load rather than retaining an unbounded queue of commands. */
+async function withApiSlot<T>(run: () => Promise<T>): Promise<T> {
+  if (activeRequests >= maxConcurrentRequests) {
+    throw new ApiError(503, 'busy', 'The document service is busy. Please try again in a few seconds.');
+  }
+  activeRequests++;
+  try {
+    return await run();
+  } catch (error) {
+    if (error instanceof Error && (error.name === 'TimeoutError' || error.name === 'AbortError')) {
+      throw new ApiError(504, 'timeout', 'The document service took too long to respond. Please try again later.');
+    }
+    throw error;
+  } finally {
+    activeRequests--;
+  }
+}
+
 export async function eventsAvailable() {
   return (await eventsProblem()) === null;
 }
@@ -14,35 +35,44 @@ export async function eventsAvailable() {
 export async function eventsProblem(): Promise<string | null> {
   const url = `${config.apiUrl}/api/events/health`;
   try {
-    const response = await fetch(url, { redirect: 'error', signal: AbortSignal.timeout(6000) });
-    if (response.status === 204) return null;
-    if (response.status === 404) return `${url} returned 404. Set EVENTS_ENABLED=true for pdfsign too and restart it.`;
-    if (response.status === 503) return 'pdfsign cannot reach the calendar. The Status page in pdfsign shows the connection details.';
-    return `${url} returned HTTP ${response.status}.`;
+    return await withApiSlot(async () => {
+      const response = await fetch(url, { redirect: 'error', signal: AbortSignal.timeout(6000) });
+      await response.body?.cancel();
+      if (response.status === 204) return null;
+      if (response.status === 404) return `${url} returned 404. Set EVENTS_ENABLED=true for pdfsign too and restart it.`;
+      if (response.status === 503) return 'pdfsign cannot reach the calendar. The Status page in pdfsign shows the connection details.';
+      return `${url} returned HTTP ${response.status}.`;
+    });
   } catch (e) {
     return `cannot reach pdfsign at ${config.apiUrl} (${e instanceof Error ? e.message : e}). Check PDFSIGN_URL.`;
   }
 }
 
 async function call<T>(method: string, path: string, body?: unknown): Promise<T> {
-  const res = await fetch(`${config.apiUrl}/api/v1${path}`, {
-    method,
-    headers: {
-      authorization: `Bearer ${config.apiKey}`,
-      ...(body !== undefined ? { 'content-type': 'application/json' } : {}),
-    },
-    body: body !== undefined ? JSON.stringify(body) : undefined,
+  return withApiSlot(async () => {
+    const res = await fetch(`${config.apiUrl}/api/v1${path}`, {
+      method,
+      redirect: 'error',
+      signal: AbortSignal.timeout(15_000),
+      headers: {
+        authorization: `Bearer ${config.apiKey}`,
+        ...(body !== undefined ? { 'content-type': 'application/json' } : {}),
+      },
+      body: body !== undefined ? JSON.stringify(body) : undefined,
+    });
+    if (!res.ok) {
+      let msg = res.statusText, code = 'error';
+      try {
+        const j: any = await res.json();
+        msg = j.error ?? msg;
+        code = j.code ?? code;
+      } catch (error) {
+        if (error instanceof Error && (error.name === 'TimeoutError' || error.name === 'AbortError')) throw error;
+      }
+      throw new ApiError(res.status, code, msg);
+    }
+    return await res.json() as T;
   });
-  if (!res.ok) {
-    let msg = res.statusText, code = 'error';
-    try {
-      const j: any = await res.json();
-      msg = j.error ?? msg;
-      code = j.code ?? code;
-    } catch {}
-    throw new ApiError(res.status, code, msg);
-  }
-  return res.json() as Promise<T>;
 }
 
 export interface Submission {

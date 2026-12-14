@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { modal } from '../../lib/modal';
   import { admin, copy, downloadBlob, fmtDate } from '../../lib/api';
 
   let { templateId, templateName }: { templateId: string; templateName: string } = $props();
@@ -103,10 +104,9 @@
 </div>
 
 {#if qrFor}
-  <div class="modal-backdrop" role="presentation" onclick={(e) => e.target === e.currentTarget && (qrFor = null)}>
-    <div class="modal" style="width:min(460px,100%);text-align:center">
+  <dialog class="modal" use:modal={() => (qrFor = null)} aria-label="QR code" style="width:min(460px,100%);text-align:center">
       <div class="row"><h3 class="grow" style="margin:0;text-align:left">{qrFor.label || templateName}</h3><button class="ghost small" onclick={() => (qrFor = null)}>✕</button></div>
-      <img src={qrUrl(qrFor)} alt="QR code" style="width:300px;height:300px;margin:12px auto;display:block" />
+      <img src={qrUrl(qrFor)} alt="QR code" style="width:300px;max-width:100%;height:auto;margin:12px auto;display:block" />
       <input readonly value={qrFor.url} />
       <div class="row" style="margin-top:12px;justify-content:center">
         <button class="primary" onclick={() => printPoster(qrFor!)}>Print poster</button>
@@ -114,8 +114,7 @@
         <button onclick={() => downloadSvg(qrFor!)}>SVG</button>
         <button onclick={() => copy(qrFor!.url)}>Copy link</button>
       </div>
-    </div>
-  </div>
+  </dialog>
 {/if}
 
 <style>

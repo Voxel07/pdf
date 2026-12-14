@@ -62,12 +62,80 @@ fn prune(state: &AppState) {
     state.export_jobs.lock().unwrap().retain(|_, j| j.finished.is_none_or(|f| f.elapsed() < KEEP));
 }
 
+/// Capture files from the previous process before accepting requests. Periodic cleanup
+/// only examines this list, so even a long-running new export cannot be mistaken for stale
+/// work. Legacy names are included to clean leftovers when upgrading.
+fn startup_files(dir: &std::path::Path, prefix: &str) -> std::io::Result<Vec<PathBuf>> {
+    let mut files = Vec::new();
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        let legacy = name.strip_prefix("pdfsign-export-")
+            .map(|s| s.strip_suffix(".zip").unwrap_or(s))
+            .is_some_and(|s| s.len() == 10 && s.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_'));
+        if name.starts_with(prefix) || legacy { files.push(entry.path()); }
+    }
+    Ok(files)
+}
+
+fn cleanup_stale_files(files: &mut Vec<PathBuf>) {
+    files.retain(|path| {
+        let cleanup = || -> std::io::Result<bool> {
+            let metadata = match std::fs::symlink_metadata(path) {
+                Ok(metadata) => metadata,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+                Err(e) => return Err(e),
+            };
+            if !metadata.modified()?.elapsed().is_ok_and(|age| age >= KEEP) { return Ok(true); }
+            if metadata.is_dir() {
+                std::fs::remove_dir_all(path)?;
+            } else {
+                std::fs::remove_file(path)?;
+            }
+            Ok(false)
+        };
+        match cleanup() {
+            Ok(keep) => keep,
+            Err(e) => {
+                tracing::warn!("stale export cleanup failed for {}: {e}", path.display());
+                true
+            }
+        }
+    });
+}
+
+pub(crate) fn staging_purpose(state: &AppState) -> String {
+    let key = sha256_hex(state.cfg.data_dir.to_string_lossy().as_bytes());
+    format!("pdfsign-export-{}", &key[..16])
+}
+
+pub async fn spawn_cleanup(state: AppState) {
+    let prefix = format!(".{}-", staging_purpose(&state));
+    let files = match state.blocking(move || startup_files(&std::env::temp_dir(), &prefix)).await {
+        Ok(Ok(files)) => files,
+        result => {
+            tracing::warn!("could not list stale exports: {result:?}");
+            Vec::new()
+        }
+    };
+    tokio::spawn(async move {
+        let mut files = files;
+        let mut interval = tokio::time::interval(Duration::from_secs(60));
+        loop {
+            interval.tick().await;
+            prune(&state);
+            // Newly crashed files younger than KEEP also expire without another restart.
+            if !files.is_empty() {
+                files = state.blocking(move || { cleanup_stale_files(&mut files); files }).await.unwrap_or_default();
+            }
+        }
+    });
+}
+
 /// Starts an export and returns its job; poll [`get`] for progress.
 pub async fn start(state: &AppState, req: StartRequest, actor: &str) -> AppResult<ExportJob> {
     prune(state);
-    if state.export_jobs.lock().unwrap().values().filter(|j| j.running).count() >= MAX_RUNNING {
-        return Err(AppError::conflict("export_busy", "two exports are already running - wait for one to finish"));
-    }
     let template = match req.template.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
         Some(t) => Some(service::get_template(&state.pool, t).await?),
         None => None,
@@ -91,7 +159,15 @@ pub async fn start(state: &AppState, req: StartRequest, actor: &str) -> AppResul
         zip: None,
         finished: None,
     };
-    state.export_jobs.lock().unwrap().insert(id.clone(), job.clone());
+    {
+        // Resolve the template before taking the lock, then check and reserve together.
+        // No await may separate these two operations.
+        let mut jobs = state.export_jobs.lock().unwrap();
+        if jobs.values().filter(|j| j.running).count() >= MAX_RUNNING {
+            return Err(AppError::conflict("export_busy", "two exports are already running - wait for one to finish"));
+        }
+        jobs.insert(id.clone(), job.clone());
+    }
 
     let dir = req.dir.unwrap_or_else(|| state.cfg.export_dir.clone());
     let state = state.clone();
@@ -141,7 +217,7 @@ pub async fn start(state: &AppState, req: StartRequest, actor: &str) -> AppResul
             Err(e) => activity::error(&state.pool, "export", Some(actor.as_str()), format!("{what} failed: {e}")).await,
         }
         let filename = match &template {
-            Some(t) => format!("signatures-{}-{}.zip", t.slug, chrono::Utc::now().format("%Y-%m-%d")),
+            Some(t) => format!("signatures-{}-{}.zip", safe_filename(&t.slug), chrono::Utc::now().format("%Y-%m-%d")),
             None => format!("signatures-{}.zip", chrono::Utc::now().format("%Y-%m-%d")),
         };
         if let Some(j) = state.export_jobs.lock().unwrap().get_mut(&id) {
@@ -179,4 +255,93 @@ pub fn take_zip(state: &AppState, id: &str) -> AppResult<(String, Arc<TempFile>)
     let zip = j.zip.take().ok_or_else(|| AppError::not_found("this ZIP is not ready or was already downloaded"))?;
     j.ready = false;
     Ok((j.filename.clone().unwrap_or_else(|| "signatures.zip".into()), zip))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn startup_cleanup_removes_only_stale_exports() {
+        let staging = crate::backup::PrivateDir::create(&std::env::temp_dir(), "pdfsign-cleanup-test").unwrap();
+        let dir = &staging.0;
+        let old = dir.join(".pdfsign-export-test-old.zip");
+        let fresh = dir.join(".pdfsign-export-test-fresh.zip");
+        let unrelated = dir.join("other.zip");
+        let old_dir = dir.join(".pdfsign-export-test-old-dir");
+        for path in [&old, &fresh, &unrelated] { std::fs::write(path, b"private").unwrap(); }
+        std::fs::create_dir(&old_dir).unwrap();
+        std::fs::write(old_dir.join("private.pdf"), b"private").unwrap();
+        let expired = std::time::SystemTime::now() - KEEP - Duration::from_secs(1);
+        for path in [&old, &old_dir, &unrelated] {
+            std::fs::File::open(path).unwrap().set_times(std::fs::FileTimes::new().set_modified(expired)).unwrap();
+        }
+        let mut files = startup_files(dir, ".pdfsign-export-test-").unwrap();
+        cleanup_stale_files(&mut files);
+        assert!(!old.exists());
+        assert!(!old_dir.exists());
+        assert!(fresh.exists());
+        assert!(unrelated.exists());
+        // A new export created after startup is excluded even if it becomes old.
+        let newer = dir.join(".pdfsign-export-test-new.zip");
+        std::fs::write(&newer, b"active").unwrap();
+        for path in [&fresh, &newer] {
+            std::fs::File::open(path).unwrap().set_times(std::fs::FileTimes::new().set_modified(expired)).unwrap();
+        }
+        cleanup_stale_files(&mut files);
+        assert!(!fresh.exists());
+        assert!(newer.exists());
+    }
+
+    #[tokio::test]
+    async fn capacity_is_reserved_atomically_and_periodic_pruning_needs_no_api_calls() {
+        let e = crate::tests::env().await;
+        let template = service::create_template(&e.st, "Export", &crate::pdf::tests::blank_pdf(), vec![], vec![], None).await.unwrap();
+        let person = service::create_person(&e.st.pool, "Export Signer", None, None).await.unwrap();
+        let (sub, _) = service::find_or_create_submission(&e.st.pool, &template, &person, false, None).await.unwrap();
+        sqlx::query("UPDATE submissions SET status = 'completed', completed_at = ? WHERE id = ?")
+            .bind(now()).bind(sub.id).execute(&e.st.pool).await.unwrap();
+        let cpu = e.st.pause_cpu().await;
+        // Hold every connection so background jobs cannot finish before all starts race.
+        let mut connections = Vec::new();
+        for _ in 0..8 { connections.push(e.st.pool.acquire().await.unwrap()); }
+        let mut starts = Vec::new();
+        for _ in 0..16 {
+            let state = e.st.clone();
+            let template_id = template.id.clone();
+            starts.push(tokio::spawn(async move {
+                start(&state, StartRequest { kind: Kind::Zip, dir: None, template: Some(template_id) }, "test").await
+            }));
+        }
+        tokio::task::yield_now().await;
+        drop(connections);
+        let mut accepted = 0;
+        for request in starts {
+            match request.await.unwrap() {
+                Ok(_) => accepted += 1,
+                Err(e) => assert_eq!(e.code, "export_busy"),
+            }
+        }
+        assert_eq!(accepted, MAX_RUNNING);
+        drop(cpu);
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while e.st.export_jobs.lock().unwrap().values().any(|j| j.running) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }).await.unwrap();
+        let paths: Vec<_> = {
+            let mut jobs = e.st.export_jobs.lock().unwrap();
+            jobs.values_mut().map(|j| {
+                j.finished = Some(Instant::now() - KEEP - Duration::from_secs(1));
+                j.zip.as_ref().unwrap().0.clone()
+            }).collect()
+        };
+        spawn_cleanup(e.st.clone()).await;
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !e.st.export_jobs.lock().unwrap().is_empty() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }).await.unwrap();
+        assert!(paths.iter().all(|p| !p.exists()));
+    }
 }

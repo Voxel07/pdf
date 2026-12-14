@@ -211,6 +211,19 @@ pub fn safe_filename(s: &str) -> String {
     if out.is_empty() { "unnamed".into() } else { out.chars().take(80).collect() }
 }
 
+/// Validate an entire filename or directory name before joining it to a trusted root.
+/// Reject both Unix and Windows separators, drive syntax, and control characters.
+pub fn filename_component(name: &str) -> AppResult<&str> {
+    use std::path::{Component, Path};
+    let mut parts = Path::new(name).components();
+    if name.is_empty() || name.contains(['/', '\\', ':']) || name.chars().any(char::is_control)
+        || !matches!(parts.next(), Some(Component::Normal(_))) || parts.next().is_some()
+    {
+        return Err(AppError::bad_request("invalid filename: expected a single normal path component"));
+    }
+    Ok(name)
+}
+
 /// An IP network (`10.0.0.0/8`, `::1/128`, or a bare address).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct IpNet {

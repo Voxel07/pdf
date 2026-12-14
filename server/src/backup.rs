@@ -29,11 +29,15 @@ pub const CALENDAR_MAX_BYTES: usize = 128 * 1024 * 1024;
 /// Archive layout written to `manifest.json`; restores accept only this format.
 const BACKUP_FORMAT: u64 = 2;
 const CALENDAR_DB: &str = "calendar.sqlite";
+pub(crate) const RESTORE_MAX_ENTRIES: usize = 20_000;
+pub(crate) const RESTORE_DB_MAX_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+pub(crate) const RESTORE_PDF_MAX_BYTES: u64 = 64 * 1024 * 1024;
+pub(crate) const RESTORE_TOTAL_MAX_BYTES: u64 = 16 * 1024 * 1024 * 1024;
 
-struct PrivateDir(PathBuf);
+pub(crate) struct PrivateDir(pub(crate) PathBuf);
 
 impl PrivateDir {
-    fn create(parent: &Path, purpose: &str) -> anyhow::Result<Self> {
+    pub(crate) fn create(parent: &Path, purpose: &str) -> anyhow::Result<Self> {
         let path = parent.join(format!(".{purpose}-{}", new_id()));
         let mut builder = DirBuilder::new();
         #[cfg(unix)]
@@ -58,7 +62,7 @@ impl Drop for PrivateDir {
     }
 }
 
-fn private_file(path: &Path) -> std::io::Result<File> {
+pub(crate) fn private_file(path: &Path) -> std::io::Result<File> {
     let mut options = OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
@@ -599,6 +603,12 @@ impl RestoreFiles {
     }
 }
 
+fn copy_restore_entry(reader: impl Read, out: &mut impl Write, limit: u64) -> anyhow::Result<u64> {
+    let copied = std::io::copy(&mut reader.take(limit + 1), out)?;
+    anyhow::ensure!(copied <= limit, "backup entry exceeds extracted-byte limit");
+    Ok(copied)
+}
+
 /// Restores a backup archive into `data_dir`. The server must not be running.
 ///
 /// The archive is extracted into a staging folder next to the data and validated first
@@ -609,6 +619,7 @@ pub async fn restore(
     archive: &Path, data_dir: &Path, calendar_dir: Option<&Path>, signing_only: bool, force: bool,
 ) -> anyhow::Result<RestoreResult> {
     let mut zip = zip::ZipArchive::new(File::open(archive).with_context(|| format!("opening {}", archive.display()))?)?;
+    anyhow::ensure!(zip.len() <= RESTORE_MAX_ENTRIES, "backup has too many entries (maximum {RESTORE_MAX_ENTRIES})");
     if zip.by_name("pdfsign.db").is_err() {
         bail!("{} is not a pdfsign backup", archive.display());
     }
@@ -632,8 +643,9 @@ pub async fn restore(
     let staging = &signing.staging.0;
     let staged = async {
         std::fs::create_dir(staging.join("templates"))?;
+        let mut total = 0u64;
         for i in 0..zip.len() {
-            let mut entry = zip.by_index(i)?;
+            let entry = zip.by_index(i)?;
             let name = entry.name()?.to_string();
             let target = match name.as_str() {
                 "pdfsign.db" => staging.join("pdfsign.db"),
@@ -646,13 +658,16 @@ pub async fn restore(
                     .is_some_and(|id| uuid::Uuid::parse_str(id).is_ok()) => staging.join(n),
                 _ => continue,
             };
+            let limit = match name.as_str() {
+                "pdfsign.db" => RESTORE_DB_MAX_BYTES,
+                CALENDAR_DB => CALENDAR_MAX_BYTES as u64,
+                _ => RESTORE_PDF_MAX_BYTES,
+            };
+            anyhow::ensure!(entry.size() <= limit, "backup entry '{name}' exceeds its size limit ({limit} bytes)");
+            anyhow::ensure!(entry.size() <= RESTORE_TOTAL_MAX_BYTES - total, "backup exceeds total extracted-byte limit");
             let mut out = private_file(&target)?;
-            if name == CALENDAR_DB {
-                let copied = std::io::copy(&mut entry.take(CALENDAR_MAX_BYTES as u64 + 1), &mut out)?;
-                anyhow::ensure!(copied <= CALENDAR_MAX_BYTES as u64, "calendar snapshot exceeds 128 MiB");
-            } else {
-                std::io::copy(&mut entry, &mut out)?;
-            }
+            let copied = copy_restore_entry(entry, &mut out, limit.min(RESTORE_TOTAL_MAX_BYTES - total))?;
+            total += copied;
             out.sync_all()?;
         }
         validate_snapshot(staging).await?;
@@ -700,6 +715,15 @@ mod tests {
 
     fn at(day: NaiveDate, h: u32, m: u32) -> DateTime<Utc> {
         local_to_utc(day.and_hms_opt(h, m, 0).unwrap())
+    }
+
+    #[test]
+    fn extraction_stops_at_the_limit_even_if_the_declared_size_lies() {
+        let mut out = Vec::new();
+        assert!(copy_restore_entry(std::io::repeat(0), &mut out, 1024).is_err());
+        assert_eq!(out.len(), 1025);
+        let mut out = Vec::new();
+        assert_eq!(copy_restore_entry(&b"ok"[..], &mut out, 2).unwrap(), 2);
     }
 
     #[test]

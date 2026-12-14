@@ -1,50 +1,94 @@
 <script lang="ts">
+  import { modal } from './modal';
   let { title = 'Sign here', onsave, oncancel }: { title?: string; onsave: (dataUrl: string) => void; oncancel: () => void } = $props();
 
   let canvas: HTMLCanvasElement;
   let ctx: CanvasRenderingContext2D;
   let empty = $state(true);
   let drawing = false;
+  let cssWidth = 0;
+  let cssHeight = 0;
   let last: { x: number; y: number; t: number } | null = null;
   let lastMid: { x: number; y: number } | null = null;
   let lineW = 2.5;
-  const strokes: ImageData[] = [];
+  type Point = { x: number; y: number };
+  type Segment = { from: Point; control: Point; to: Point; width: number };
+  type Stroke = { start: Point; segments: Segment[] };
+  const strokes: Stroke[] = [];
+
+  function drawSegment(segment: Segment) {
+    ctx.lineWidth = segment.width * Math.min(cssWidth, cssHeight);
+    ctx.beginPath();
+    ctx.moveTo(segment.from.x * cssWidth, segment.from.y * cssHeight);
+    ctx.quadraticCurveTo(segment.control.x * cssWidth, segment.control.y * cssHeight, segment.to.x * cssWidth, segment.to.y * cssHeight);
+    ctx.stroke();
+  }
+
+  function drawDot(point: Point) {
+    ctx.beginPath();
+    ctx.arc(point.x * cssWidth, point.y * cssHeight, 0.007 * Math.min(cssWidth, cssHeight), 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  function normalized(point: Point): Point {
+    return { x: point.x / cssWidth, y: point.y / cssHeight };
+  }
+
+  function replay() {
+    ctx.clearRect(0, 0, cssWidth, cssHeight);
+    if (cssWidth > 0 && cssHeight > 0) {
+      for (const stroke of strokes) {
+        drawDot(stroke.start);
+        for (const segment of stroke.segments) drawSegment(segment);
+      }
+    }
+    empty = !cssWidth || !cssHeight || strokes.length === 0;
+  }
 
   $effect(() => {
-    const dpr = Math.max(window.devicePixelRatio || 1, 2);
-    const rect = canvas.getBoundingClientRect();
-    canvas.width = rect.width * dpr;
-    canvas.height = rect.height * dpr;
-    ctx = canvas.getContext('2d')!;
-    ctx.scale(dpr, dpr);
-    ctx.lineCap = 'round';
-    ctx.lineJoin = 'round';
-    ctx.strokeStyle = '#14215a';
-    ctx.fillStyle = '#14215a';
+    const resize = () => {
+      up();
+      const rect = canvas.getBoundingClientRect();
+      cssWidth = rect.width;
+      cssHeight = rect.height;
+      const dpr = Math.min(3, Math.max(window.devicePixelRatio || 1, 2));
+      canvas.width = Math.round(cssWidth * dpr);
+      canvas.height = Math.round(cssHeight * dpr);
+      ctx = canvas.getContext('2d')!;
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      ctx.lineCap = 'round';
+      ctx.lineJoin = 'round';
+      ctx.strokeStyle = ctx.fillStyle = '#14215a';
+      replay();
+    };
+    const observer = new ResizeObserver(resize);
+    observer.observe(canvas);
+    resize();
+    return () => observer.disconnect();
   });
 
   function pos(e: PointerEvent) {
     const r = canvas.getBoundingClientRect();
-    return { x: e.clientX - r.left, y: e.clientY - r.top, t: performance.now() };
+    return { x: Math.max(0, Math.min(r.width, e.clientX - r.left)), y: Math.max(0, Math.min(r.height, e.clientY - r.top)), t: performance.now() };
   }
 
   function down(e: PointerEvent) {
+    if (drawing || !cssWidth || !cssHeight || e.button !== 0) return;
     e.preventDefault();
     canvas.setPointerCapture(e.pointerId);
-    strokes.push(ctx.getImageData(0, 0, canvas.width, canvas.height));
     drawing = true;
     last = pos(e);
     lastMid = { x: last.x, y: last.y };
     lineW = 2.6;
-    ctx.beginPath();
-    ctx.arc(last.x, last.y, 1.3, 0, Math.PI * 2);
-    ctx.fill();
+    strokes.push({ start: normalized(last), segments: [] });
+    drawDot(normalized(last));
     empty = false;
   }
 
   function move(e: PointerEvent) {
     if (!drawing || !last) return;
-    const events = e.getCoalescedEvents?.() ?? [e];
+    const coalesced = e.getCoalescedEvents?.();
+    const events = coalesced?.length ? coalesced : [e];
     for (const ev of events) {
       const p = pos(ev);
       const dist = Math.hypot(p.x - last.x, p.y - last.y);
@@ -54,11 +98,9 @@
       const target = Math.max(1.2, Math.min(3.6, 3.6 - v * 1.1)) * (0.6 + pressure * 0.8);
       lineW = lineW * 0.7 + target * 0.3;
       const mid = { x: (last.x + p.x) / 2, y: (last.y + p.y) / 2 };
-      ctx.lineWidth = lineW;
-      ctx.beginPath();
-      ctx.moveTo(lastMid!.x, lastMid!.y);
-      ctx.quadraticCurveTo(last.x, last.y, mid.x, mid.y);
-      ctx.stroke();
+      const segment = { from: normalized(lastMid!), control: normalized(last), to: normalized(mid), width: lineW / Math.min(cssWidth, cssHeight) };
+      strokes[strokes.length - 1].segments.push(segment);
+      drawSegment(segment);
       lastMid = mid;
       last = p;
     }
@@ -70,15 +112,15 @@
   }
 
   function clear() {
-    ctx.clearRect(0, 0, canvas.width, canvas.height);
+    up();
     strokes.length = 0;
-    empty = true;
+    replay();
   }
 
   function undo() {
-    const prev = strokes.pop();
-    if (prev) ctx.putImageData(prev, 0, 0);
-    if (strokes.length === 0) clear();
+    up();
+    strokes.pop();
+    replay();
   }
 
   /** Exports the drawing trimmed to its bounding box. */
@@ -96,7 +138,7 @@
         }
       }
     }
-    if (maxX < 0) return;
+    if (maxX < 0) { empty = true; return; }
     const pad = 6;
     minX = Math.max(0, minX - pad); minY = Math.max(0, minY - pad);
     maxX = Math.min(width - 1, maxX + pad); maxY = Math.min(height - 1, maxY + pad);
@@ -110,8 +152,7 @@
   }
 </script>
 
-<div class="modal-backdrop" role="presentation" onclick={(e) => e.target === e.currentTarget && oncancel()}>
-  <div class="modal" role="dialog" aria-label={title}>
+<dialog class="modal" use:modal={oncancel} aria-label={title}>
     <div class="row">
       <h3 class="grow" style="margin:0">{title}</h3>
       <button class="ghost small" onclick={oncancel} aria-label="Close">✕</button>
@@ -124,6 +165,8 @@
         onpointermove={move}
         onpointerup={up}
         onpointercancel={up}
+        onlostpointercapture={up}
+        aria-label="Draw your signature"
       ></canvas>
       <div class="line"></div>
       {#if empty}<div class="hint">Sign here</div>{/if}
@@ -135,12 +178,11 @@
       <button onclick={oncancel}>Cancel</button>
       <button class="primary" onclick={save} disabled={empty}>Apply signature</button>
     </div>
-  </div>
-</div>
+</dialog>
 
 <style>
   .pad { position: relative; border: 1px dashed #b8c0cf; border-radius: 10px; background: #fcfcfd; }
-  canvas { display: block; width: 100%; height: min(240px, 45vw); touch-action: none; cursor: crosshair; }
+  canvas { display: block; width: 100%; height: min(240px, 45vw, 42dvh); touch-action: none; cursor: crosshair; }
   .line { position: absolute; left: 6%; right: 6%; bottom: 26%; border-bottom: 1px solid #c7cdd8; pointer-events: none; }
   .hint { position: absolute; left: 7%; bottom: 28%; color: #b0b7c5; pointer-events: none; font-size: 0.9rem; }
 </style>

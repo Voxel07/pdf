@@ -25,7 +25,7 @@ Set up authentik sign-in as described below, then open the calendar and choose *
 | `CALENDAR_OIDC_ADMIN_GROUP` | — | Members can create and manage shared calendars and edit their events. Leave it empty to grant these permissions to everyone who signs in |
 | `CALENDAR_OIDC_SCOPES` | `openid profile email` | Scopes requested at sign-in |
 
-Group membership is read at each sign-in. A session lasts 12 hours. **Sign out** also ends the authentik session. For local development, set `CALENDAR_PUBLIC_URL=http://localhost:5174` and register `http://localhost:5174/auth/callback` in authentik.
+Group membership is read at each sign-in. A session lasts 12 hours. Identities and personal-calendar ownership are scoped to the exact OIDC issuer; changing providers does not transfer calendars to a matching subject. Sessions from another issuer are rejected. Pending sign-ins use a signed HttpOnly, SameSite=Lax cookie scoped to `/auth` for 15 minutes (Secure on HTTPS), with no pending-login database capacity to exhaust. Restarting the calendar expires pending sign-ins. **Sign out** also ends the authentik session. For local development, set `CALENDAR_PUBLIC_URL=http://localhost:5174` and register `http://localhost:5174/auth/callback` in authentik.
 
 ## Calendars
 
@@ -43,11 +43,11 @@ Open the calendar's HTTPS URL. On iPhone, choose **Share → Add to Home Screen*
 
 The standalone calendar can start with just its admin and feed tokens. Configure a distinct `CALENDAR_PDFSIGN_TOKEN` in both apps to let pdfsign manage the same events, RSVPs, and scoped credentials in `calendar.sqlite`. See the [combined deployment instructions](../README.md#3-event-scheduling). Both Compose entry points default to the volume named `calendar_calendar-data`. If your existing standalone deployment used a different project or volume name, set `CALENDAR_VOLUME_NAME` to that existing volume name. Run a single calendar service per volume so one worker delivers each webhook.
 
-For a connected deployment, [pdfsign backups](../README.md#backups) include a consistent snapshot of this database. Restoring a snapshot retires scoped calendar credentials and clears queued webhook deliveries. Standalone environment tokens remain configured outside the database.
+For a connected deployment, [pdfsign backups](../README.md#backups) include a consistent snapshot of this database. HTTP snapshots run in a separate Bun process to keep the request loop responsive; sessions and personal/additional-calendar API/feed secrets are removed from the snapshot. Restoring a snapshot retires scoped calendar credentials and clears queued webhook deliveries. Standalone environment tokens remain configured outside the database.
 
 ## Subscribe
 
-Use **Subscribe** in the app to copy the read-only iCalendar URL of the open calendar. Each calendar has its own link. In Google Calendar on a computer, add it with **Other calendars → From URL**. In Apple Calendar on iPhone, use **Calendars → Add Calendar → Add Subscription Calendar**. Event changes appear after the recipient app refreshes its feed. The link includes a token that grants access to all published event details. Links for additional calendars are derived from `CALENDAR_FEED_TOKEN`. Rotating it invalidates every link and requires subscribers to add the new ones. Deleting a calendar disables its link.
+Use **Subscribe** in the app to copy the read-only iCalendar URL of the open calendar. The default shared calendar keeps its configured link. For personal and additional shared calendars, an owner or shared editor chooses **Generate link** to create an independent random secret. The complete link is shown only once: save it and share it with subscribers. Signed-in viewers of an additional shared calendar can ask an editor for its saved link. In Google Calendar on a computer, add it with **Other calendars → From URL**. In Apple Calendar on iPhone, use **Calendars → Add Calendar → Add Subscription Calendar**. Event changes appear after the recipient app refreshes its feed. The link includes a token that grants access to all published event details. Only a SHA-256 hash of each personal/additional-calendar feed secret is stored. In **Subscribe**, owners and shared editors can rotate or revoke the link. Rotation immediately invalidates the previous URL and displays the replacement once; revocation disables subscriptions until a new link is generated. Deleting a calendar disables its link. Changing `CALENDAR_FEED_TOKEN` changes only the default shared calendar feed. Feeds send a private cache policy and support `ETag` / `If-None-Match` revalidation, including HTTP 304 for unchanged content.
 
 ## Event API
 
@@ -57,7 +57,11 @@ Open **Calendars**, select **API token** on the target calendar, and choose **Ge
 
 `CALENDAR_ADMIN_TOKEN` grants event access across all calendars, including personal calendars. Use `GET /api/v1/calendars` to find their IDs. For listing or creating events, use `/api/v1/events?calendar=<id>`. Omitting `calendar` selects the token's calendar or, for the admin token, the default shared calendar (`shared`). Event detail, update, and delete requests look up the event by ID. They also accept `?calendar=<id>` to verify its calendar.
 
-The admin token can also create shared calendars, rename and delete custom calendars, and manage per-calendar tokens. The token endpoint is `/api/v1/calendars/<id>/token`. `GET` returns the creation timestamp of the active token, `POST` replaces any active token and returns the new secret once, and `DELETE` revokes it.
+The admin token can also create shared calendars, rename and delete custom calendars, and manage per-calendar API tokens and feed links. The token endpoint is `/api/v1/calendars/<id>/token`. `GET` returns the creation timestamp of the active token, `POST` replaces any active token and returns the new secret once, and `DELETE` revokes it.
+
+Personal/additional-calendar feed management uses `/api/v1/calendars/<id>/feed`: `GET` returns `{ "created_at": <timestamp-or-null>, "feed_url": "" }`; `POST` creates or rotates the link and returns `{ "created_at": "...", "feed_url": "..." }` once (HTTP 201); `DELETE` revokes the link (HTTP 204). Owners, shared editors, and the admin token can create, rotate, or revoke; signed-in viewers can read status. Calendar-scoped API tokens cannot manage feed links. The default `shared` feed is configured by `CALENDAR_FEED_TOKEN`: `GET` returns its URL, and changing the environment token rotates it. Calendar listings preserve the `feed_url` field, using an empty string for personal/additional calendars because stored hashes cannot be converted back to secrets.
+
+Event listing accepts optional `from` and `to` query parameters, either `YYYY-MM-DD` dates (UTC midnight) or ISO timestamps with seconds and an offset. It returns events overlapping `[from, to)`; events ending exactly at `from` or starting exactly at `to` are excluded. All-day events use UTC date boundaries. A single bound is allowed; omitting both preserves the complete list. Invalid dates and reversed/equal bounds return HTTP 400. The UI requests its visible month grid plus a seven-day margin and fetches linked events directly when they fall outside that range.
 
 | Method | Path | Response |
 | --- | --- | --- |
@@ -85,9 +89,15 @@ Use the response's `ETag` as `If-Match` on edits and deletes to detect a stale r
 
 Set `CALENDAR_WEBHOOK_URL` to the API endpoint that should receive changes. Changes to the default shared calendar, from the calendar or pdfsign, send a JSON POST after the change is committed. The payload contains `id` (the delivery ID), `type` (`event.created`, `event.updated`, or `event.deleted`), `occurred_at`, and `event` (the event snapshot, including its revision). A pdfsign cancellation produces `event.updated` with `status: "cancelled"`. Saving identical values through the standalone calendar leaves the revision unchanged and produces no webhook.
 
-The receiver should return a 2xx response and use `X-Calendar-Delivery` to deduplicate retries. The same ID is present in the body. The queue survives restarts and tries up to eight times. Later deliveries may arrive while an earlier one is waiting for retry, so consumers maintaining a mirror should use the event revision to disregard older changes.
+The receiver should return a 2xx response and use `X-Calendar-Delivery` to deduplicate retries. The same ID is present in the body. The queue survives restarts and tries up to eight times. Permanently failed deliveries are retained for at most 30 days, with at most 1,000 retained failures; pending retries are preserved. Later deliveries may arrive while an earlier one is waiting for retry, so consumers maintaining a mirror should use the event revision to disregard older changes.
 
 `CALENDAR_WEBHOOK_BEARER_TOKEN` adds an Authorization bearer header. `CALENDAR_WEBHOOK_SECRET` adds `X-Calendar-Timestamp` (Unix seconds) and `X-Calendar-Signature` (`sha256=<hex>`). Verify the signature using HMAC-SHA256 over the timestamp, a dot, and the raw request body. Use the same secret on both ends.
+
+## Upgrading existing installations
+
+- Existing personal and additional shared calendar feed URLs change. Generate replacement links in **Subscribe**, save each one when it is displayed, and update subscribers. The default `/feeds/<CALENDAR_FEED_TOKEN>.ics` URL stays unchanged. Changing that token no longer rotates other calendars' feeds.
+- The first startup applies an idempotent database migration. Existing users, sessions, and calendar ownership are attributed to the exact `CALENDAR_OIDC_ISSUER` configured during that startup. Keep the existing provider configured while upgrading, before switching providers. If OIDC is not configured at upgrade time, existing identities are assigned an empty issuer and do not become owned by a later provider automatically.
+- Pending sign-ins started before the upgrade must be restarted. Saved personal/additional-calendar feed secrets cannot be redisplayed; rotate a lost link and update its subscribers. Restoring a backup requires regenerating these feed links.
 
 ## Develop locally
 

@@ -52,6 +52,7 @@ export const admin = {
   post: <T = any>(path: string, body?: unknown, headers?: Record<string, string>) => adminReq<T>('POST', path, body ?? {}, headers),
   put: <T = any>(path: string, body: unknown) => adminReq<T>('PUT', path, body),
   del: <T = any>(path: string, body?: unknown) => adminReq<T>('DELETE', path, body),
+  duplicateTemplate: (id: string, name?: string) => adminReq<Template>('POST', `/templates/${id}/duplicate`, name ? { name } : {}),
   blob: (path: string) => adminReq<Blob>('GET', path),
 };
 
@@ -170,7 +171,12 @@ export interface PersonGroup {
   name: string;
 }
 
-export const fmtDate =(s?: string | null) => (s ? new Date(s).toLocaleDateString() : '—');
+export function fmtDate(s?: string | null) {
+  if (!s) return '—';
+  // Date-only values describe a local calendar day, rather than midnight in UTC.
+  const day = /^(\d{4})-(\d{2})-(\d{2})$/.exec(s);
+  return (day ? new Date(+day[1], +day[2] - 1, +day[3]) : new Date(s)).toLocaleDateString();
+}
 export const fmtDateTime = (s?: string | null) => (s ? new Date(s).toLocaleString() : '—');
 
 export function randomId(len = 10) {

@@ -7,18 +7,22 @@
 {#if entries.length === 0}
   <p class="muted" style="margin:10px 0 0">Nothing logged yet.</p>
 {:else}
-  <table class="activity" class:compact>
-    <tbody>
-      {#each entries as e (e.id)}
-        <tr class={e.level}>
-          <td class="when small muted">{fmtDateTime(e.created_at)}</td>
-          <td class="lvl"><span class="badge {e.level === 'error' ? 'revoked' : e.level === 'warn' ? 'pending' : ''}">{e.level}</span></td>
-          {#if !compact}<td class="small muted">{e.category}</td>{/if}
-          <td class="msg">{e.message}{#if e.actor}<span class="small muted"> — {e.actor}</span>{/if}</td>
-        </tr>
-      {/each}
-    </tbody>
-  </table>
+  <!-- Keyboard focus lets users scroll wide tables with the arrow keys. -->
+  <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
+  <div class="table-scroll" role="region" aria-label="Activity log table" tabindex="0">
+    <table class="activity" class:compact>
+      <tbody>
+        {#each entries as e (e.id)}
+          <tr class={e.level}>
+            <td class="when small muted">{fmtDateTime(e.created_at)}</td>
+            <td class="lvl"><span class="badge {e.level === 'error' ? 'revoked' : e.level === 'warn' ? 'pending' : ''}">{e.level}</span></td>
+            {#if !compact}<td class="small muted">{e.category}</td>{/if}
+            <td class="msg">{e.message}{#if e.actor}<span class="small muted"> — {e.actor}</span>{/if}</td>
+          </tr>
+        {/each}
+      </tbody>
+    </table>
+  </div>
 {/if}
 
 <style>

@@ -2,7 +2,7 @@
 // confidential client using the authorization code flow with PKCE. ID tokens come straight from
 // the token endpoint over TLS, so the TLS connection authenticates them (OIDC Core 3.1.3.7) and
 // the calendar validates their claims instead of their signature. Sessions are HttpOnly cookies.
-import { createHash, randomBytes } from 'node:crypto';
+import { createHash, createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
 import { HttpError, type CalendarStore, type UiSession } from './events';
 
 export interface OidcConfig {
@@ -89,6 +89,23 @@ export function createAuth(config: OidcConfig | undefined, publicUrl: string | u
   const secure = publicUrl?.startsWith('https:') ? '; Secure' : '';
   const redirectUri = publicUrl ? `${publicUrl}/auth/callback` : undefined;
   let discovery: Promise<Discovery> | undefined;
+  // Pending sign-ins live only in this browser's signed, short-lived cookie.
+  // Restarting the process invalidates pending callbacks, without retaining anonymous server state.
+  const loginKey = randomBytes(32);
+  const context = JSON.stringify([config, redirectUri]);
+  const sign = (payload: string) => createHmac('sha256', loginKey).update(context).update(payload).digest('base64url');
+  function pending(value: string | undefined, state: string) {
+    if (!value || value.length > 2048) return undefined;
+    const [payload, signature, extra] = value.split('.');
+    if (!payload || !signature || extra || !/^[A-Za-z0-9_-]{43}$/.test(signature)) return undefined;
+    if (!timingSafeEqual(Buffer.from(signature), Buffer.from(sign(payload))) || hash(value) !== state) return undefined;
+    try {
+      const login = JSON.parse(Buffer.from(payload, 'base64url').toString('utf8'));
+      if (typeof login.expires !== 'number' || login.expires <= Date.now() || login.expires > Date.now() + 900_000
+        || typeof login.verifier !== 'string' || typeof login.nonce !== 'string') return undefined;
+      return login as { verifier: string; nonce: string; expires: number };
+    } catch { return undefined; }
+  }
 
   function discover() {
     if (!config) throw new HttpError(503, 'Sign-in is not configured. Set the CALENDAR_OIDC_* variables.');
@@ -117,10 +134,11 @@ export function createAuth(config: OidcConfig | undefined, publicUrl: string | u
       console.error('OIDC discovery failed:', error instanceof Error ? error.message : error);
       throw new HttpError(502, 'The identity provider is unavailable.');
     });
-    const state = token(32);
     const verifier = token(48);
     const nonce = token(24);
-    store.saveLogin(state, verifier, nonce);
+    const payload = Buffer.from(JSON.stringify({ verifier, nonce, expires: Date.now() + 900_000 })).toString('base64url');
+    const loginCookie = payload + '.' + sign(payload);
+    const state = hash(loginCookie);
     const url = new URL(provider.authorization_endpoint);
     url.search = new URLSearchParams({
       response_type: 'code',
@@ -136,7 +154,7 @@ export function createAuth(config: OidcConfig | undefined, publicUrl: string | u
       status: 302,
       headers: {
         Location: url.href,
-        'Set-Cookie': `${STATE_COOKIE}=${state}; Path=/auth; HttpOnly; SameSite=Lax; Max-Age=900${secure}`,
+        'Set-Cookie': `${STATE_COOKIE}=${loginCookie}; Path=/auth; HttpOnly; SameSite=Lax; Max-Age=900${secure}`,
         'Cache-Control': 'no-store',
       },
     });
@@ -152,11 +170,8 @@ export function createAuth(config: OidcConfig | undefined, publicUrl: string | u
     const code = params.get('code');
     const state = params.get('state');
     if (!code || !state) return fail(400, 'Sign-in failed', 'The identity provider sent no code or state.');
-    if (cookie(request, STATE_COOKIE) !== state) {
-      return fail(400, 'Sign-in expired', 'This sign-in was started in another browser or has expired. Try again.');
-    }
-    const login = store.takeLogin(state);
-    if (!login) return fail(400, 'Sign-in expired', 'The sign-in request expired or was already used. Try again.');
+    const login = pending(cookie(request, STATE_COOKIE), state);
+    if (!login) return fail(400, 'Sign-in expired', 'This sign-in was started in another browser or has expired. Try again.');
 
     let user: UiSession;
     try {
@@ -196,6 +211,7 @@ export function createAuth(config: OidcConfig | undefined, publicUrl: string | u
       const name = [info.name, info.preferred_username, info.email, id.sub]
         .find((value): value is string => typeof value === 'string' && value.trim() !== '')!.trim().slice(0, 120);
       user = {
+        issuer: provider.issuer,
         sub: id.sub,
         name,
         shared_editor: !config!.adminGroup || groups.includes(config!.adminGroup),
@@ -206,7 +222,7 @@ export function createAuth(config: OidcConfig | undefined, publicUrl: string | u
       return fail(502, 'Sign-in failed', 'The identity provider response could not be verified. Try again.');
     }
 
-    store.recordLogin(user.sub, user.name);
+    store.recordLogin(user.sub, user.name, user.issuer);
     const session = token(32);
     store.saveSession(hash(session), user);
     const headers = new Headers({ Location: '/', 'Cache-Control': 'no-store' });
@@ -233,7 +249,8 @@ export function createAuth(config: OidcConfig | undefined, publicUrl: string | u
     logout,
     user(request: Request) {
       const session = cookie(request, SESSION_COOKIE);
-      return session ? store.findSession(hash(session)) : undefined;
+      const user = session ? store.findSession(hash(session)) : undefined;
+      return config && user?.issuer === config.issuer ? user : undefined;
     },
   };
 }

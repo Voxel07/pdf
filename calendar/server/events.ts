@@ -1,5 +1,7 @@
 import { Database } from 'bun:sqlite';
+import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import ical, { ICalEventStatus } from 'ical-generator';
+import { scrubSnapshot } from './snapshot';
 import type { CalendarEvent, EventInput } from '../src/lib/events';
 
 export class HttpError extends Error {
@@ -55,14 +57,30 @@ export function parseEvent(raw: unknown, defaults?: Partial<EventInput>): Requir
   };
 }
 
+export function matchesEtag(request: Request, etag: string) {
+  const normalize = (value: string) => value.trim().replace(/^W\//, '');
+  return (request.headers.get('If-None-Match') ?? '').split(',').some((value) => value.trim() === '*' || normalize(value) === normalize(etag));
+}
+
+export interface EventRange { from?: string; to?: string }
+export function parseEventRange(params: URLSearchParams): EventRange {
+  const range: EventRange = {};
+  for (const key of ['from', 'to'] as const) {
+    const value = params.get(key);
+    if (value !== null) range[key] = validDate(value) ? value + 'T00:00:00.000Z' : eventDate(value, false, key);
+  }
+  if (range.from && range.to && range.from >= range.to) throw new HttpError(400, 'to must be after from.');
+  return range;
+}
+
 /** The default shared calendar used by pdfsign, the admin token API and `CALENDAR_FEED_TOKEN`. */
 export const SHARED = 'shared';
 const MAX_CALENDARS = 20;
 
 type StoredEvent = Omit<CalendarEvent, 'all_day'> & { all_day: number; calendar_id: string; deleted_at: string | null };
 interface OwnCalendar { id: string; name: string; created_at: string }
-export interface StoredCalendar extends OwnCalendar { owner: string; is_shared: 0 | 1 }
-export interface UiSession { sub: string; name: string; shared_editor: boolean; expires_at: number }
+export interface StoredCalendar extends OwnCalendar { owner: string; owner_issuer: string; is_shared: 0 | 1 }
+export interface UiSession { issuer: string; sub: string; name: string; shared_editor: boolean; expires_at: number }
 
 export function parseCalendarName(value: unknown) {
   const name = typeof value === 'string' ? value.trim() : '';
@@ -113,7 +131,7 @@ function pdfsignEvent(row: EventDetail) {
   };
 }
 
-export function openCalendar(filename: string, webhookEnabled: boolean) {
+export function openCalendar(filename: string, webhookEnabled: boolean, issuer = '') {
   const db = new Database(filename, { strict: true });
   db.exec(`
     PRAGMA journal_mode = WAL;
@@ -232,10 +250,42 @@ export function openCalendar(filename: string, webhookEnabled: boolean) {
     }
   }).immediate();
 
+  // Attribute legacy identities once, to the provider configured during this upgrade.
+  db.transaction(() => {
+    const has = (table: string, name: string) => db.query<{ name: string }, []>(`SELECT name FROM pragma_table_info('${table}')`).all().some((c) => c.name === name);
+    if (!has('calendars', 'owner_issuer')) {
+      db.exec("ALTER TABLE calendars ADD COLUMN owner_issuer TEXT NOT NULL DEFAULT ''");
+      db.query('UPDATE calendars SET owner_issuer = ?').run(issuer);
+    }
+    if (!has('calendar_users', 'issuer')) {
+      db.exec(`ALTER TABLE calendar_users RENAME TO calendar_users_legacy;
+        CREATE TABLE calendar_users (issuer TEXT NOT NULL, sub TEXT NOT NULL, name TEXT NOT NULL,
+          first_login_at TEXT NOT NULL, last_login_at TEXT NOT NULL, PRIMARY KEY (issuer, sub));`);
+      db.query('INSERT INTO calendar_users SELECT ?, sub, name, first_login_at, last_login_at FROM calendar_users_legacy').run(issuer);
+      db.exec('DROP TABLE calendar_users_legacy');
+    }
+    if (!has('ui_sessions', 'issuer')) {
+      db.exec("ALTER TABLE ui_sessions ADD COLUMN issuer TEXT NOT NULL DEFAULT ''");
+      db.query('UPDATE ui_sessions SET issuer = ?').run(issuer);
+    }
+    if (!has('webhook_outbox', 'failed_at')) db.exec('ALTER TABLE webhook_outbox ADD COLUMN failed_at INTEGER');
+    db.query('UPDATE webhook_outbox SET failed_at = ? WHERE next_attempt IS NULL AND failed_at IS NULL').run(Date.now());
+    db.exec(`CREATE TABLE IF NOT EXISTS calendar_feed_tokens (
+      calendar_id TEXT PRIMARY KEY NOT NULL, token_hash TEXT NOT NULL, created_at TEXT NOT NULL);
+      CREATE INDEX IF NOT EXISTS calendars_identity ON calendars(owner_issuer, owner, created_at);
+      CREATE INDEX IF NOT EXISTS events_range_start ON events(calendar_id, all_day, starts_at) WHERE deleted_at IS NULL;
+      CREATE INDEX IF NOT EXISTS events_range_end ON events(calendar_id, all_day, ends_at) WHERE deleted_at IS NULL;
+      CREATE INDEX IF NOT EXISTS webhook_failed ON webhook_outbox(failed_at) WHERE next_attempt IS NULL;
+      DELETE FROM oidc_logins;`);
+  }).immediate();
+
   const findStoredCalendar = db.query<StoredCalendar, [string]>('SELECT * FROM calendars WHERE id = ?');
   const find = db.query<StoredEvent, [string, string]>('SELECT * FROM events WHERE id = ? AND calendar_id = ? AND deleted_at IS NULL');
   const findCalendar = db.query<{ calendar_id: string }, [string]>('SELECT calendar_id FROM events WHERE id = ? AND deleted_at IS NULL');
   const list = db.query<StoredEvent, [string]>('SELECT * FROM events WHERE calendar_id = ? AND deleted_at IS NULL ORDER BY starts_at, id');
+  const ranged = db.query<StoredEvent, [string, number, string, string]>(`
+    SELECT * FROM events WHERE calendar_id = ?1 AND all_day = ?2 AND deleted_at IS NULL
+      AND ends_at > ?3 AND starts_at < ?4 ORDER BY starts_at, id`);
   const feed = db.query<StoredEvent, [string, string]>(
     'SELECT * FROM events WHERE calendar_id = ?1 AND (deleted_at IS NULL OR deleted_at >= ?2) ORDER BY starts_at, id',
   );
@@ -245,7 +295,7 @@ export function openCalendar(filename: string, webhookEnabled: boolean) {
     WHERE next_attempt <= ? ORDER BY next_attempt, rowid LIMIT 1
   `);
   const delivered = db.query('DELETE FROM webhook_outbox WHERE id = ?');
-  const retry = db.query('UPDATE webhook_outbox SET attempts = ?, next_attempt = ? WHERE id = ?');
+  const retry = db.query('UPDATE webhook_outbox SET attempts = ?, next_attempt = ?, failed_at = ? WHERE id = ?');
   const findRequest = db.query<{ request: string; response: string }, [string, string]>(
     'SELECT request, response FROM calendar_create_requests WHERE calendar_id = ? AND key = ?',
   );
@@ -354,24 +404,24 @@ export function openCalendar(filename: string, webhookEnabled: boolean) {
     recordChange('event.deleted', event, calendar);
   });
 
-  const ownCalendars = db.query<OwnCalendar, [string]>(
-    'SELECT id, name, created_at FROM calendars WHERE owner = ? AND is_shared = 0 ORDER BY created_at, id',
+  const ownCalendars = db.query<OwnCalendar, [string, string]>(
+    'SELECT id, name, created_at FROM calendars WHERE owner = ? AND owner_issuer = ? AND is_shared = 0 ORDER BY created_at, id',
   );
-  const visibleCalendars = db.query<StoredCalendar, [string]>(
-    'SELECT * FROM calendars WHERE owner = ? OR is_shared = 1 ORDER BY is_shared DESC, created_at, id',
+  const visibleCalendars = db.query<StoredCalendar, [string, string]>(
+    'SELECT * FROM calendars WHERE (owner = ? AND owner_issuer = ?) OR is_shared = 1 ORDER BY is_shared DESC, created_at, id',
   );
   const allCalendars = db.query<StoredCalendar, []>('SELECT * FROM calendars ORDER BY is_shared DESC, created_at, id');
   const revokeCalendarToken = db.query('DELETE FROM calendar_api_tokens WHERE calendar_id = ?');
-  const insertCalendar = db.query('INSERT INTO calendars (id, owner, name, created_at, is_shared) VALUES (?, ?, ?, ?, ?)');
+  const insertCalendar = db.query('INSERT INTO calendars (id, owner, name, created_at, is_shared, owner_issuer) VALUES (?, ?, ?, ?, ?, ?)');
 
-  const createCalendar = db.transaction((owner: string, name: string, shared = false) => {
-    if (!shared && ownCalendars.all(owner).length >= MAX_CALENDARS) {
+  const createCalendar = db.transaction((owner: string, name: string, shared = false, ownerIssuer = issuer) => {
+    if (!shared && ownCalendars.all(owner, ownerIssuer).length >= MAX_CALENDARS) {
       throw new HttpError(409, `You can have up to ${MAX_CALENDARS} calendars.`);
     }
     const calendar: StoredCalendar = {
-      id: crypto.randomUUID(), name, owner, created_at: new Date().toISOString(), is_shared: shared ? 1 : 0,
+      id: crypto.randomUUID(), name, owner, owner_issuer: ownerIssuer, created_at: new Date().toISOString(), is_shared: shared ? 1 : 0,
     };
-    insertCalendar.run(calendar.id, calendar.owner, calendar.name, calendar.created_at, calendar.is_shared);
+    insertCalendar.run(calendar.id, calendar.owner, calendar.name, calendar.created_at, calendar.is_shared, calendar.owner_issuer);
     return calendar;
   });
 
@@ -380,18 +430,19 @@ export function openCalendar(filename: string, webhookEnabled: boolean) {
     db.query('DELETE FROM events WHERE calendar_id = ?').run(id);
     db.query('DELETE FROM calendar_create_requests WHERE calendar_id = ?').run(id);
     revokeCalendarToken.run(id);
+    db.query('DELETE FROM calendar_feed_tokens WHERE calendar_id = ?').run(id);
     db.query('DELETE FROM calendars WHERE id = ?').run(id);
   });
 
   /** Records a sign-in. A user's first sign-in creates their first personal calendar. */
-  const recordLogin = db.transaction((sub: string, name: string) => {
+  const recordLogin = db.transaction((sub: string, name: string, userIssuer = issuer) => {
     const now = new Date().toISOString();
     const first = db.query(`
-      INSERT INTO calendar_users (sub, name, first_login_at, last_login_at) VALUES (?1, ?2, ?3, ?3)
-      ON CONFLICT (sub) DO NOTHING
-    `).run(sub, name, now).changes > 0;
-    if (!first) db.query('UPDATE calendar_users SET name = ?, last_login_at = ? WHERE sub = ?').run(name, now, sub);
-    else if (ownCalendars.all(sub).length === 0) createCalendar(sub, 'Personal');
+      INSERT INTO calendar_users (sub, name, first_login_at, last_login_at, issuer) VALUES (?1, ?2, ?3, ?3, ?4)
+      ON CONFLICT (issuer, sub) DO NOTHING
+    `).run(sub, name, now, userIssuer).changes > 0;
+    if (!first) db.query('UPDATE calendar_users SET name = ?, last_login_at = ? WHERE sub = ? AND issuer = ?').run(name, now, sub, userIssuer);
+    else if (ownCalendars.all(sub, userIssuer).length === 0) createCalendar(sub, 'Personal', false, userIssuer);
   });
 
   const respond = db.transaction((id: string, user: string, response: Rsvp) => {
@@ -407,15 +458,25 @@ export function openCalendar(filename: string, webhookEnabled: boolean) {
   });
 
   return {
-    list: (calendar = SHARED) => list.all(calendar).map(publicEvent),
+    list(calendar = SHARED, range?: EventRange) {
+      if (!range?.from && !range?.to) return list.all(calendar).map(publicEvent);
+      const upper = range.to ?? '9999-12-31T23:59:59.999Z';
+      // All-day dates sort before timestamps on the same UTC date. Strip midnight
+      // from the exclusive upper bound so events starting exactly there are excluded.
+      const allDayUpper = upper.endsWith('T00:00:00.000Z') ? upper.slice(0, 10) : upper;
+      return [
+        ...ranged.all(calendar, 0, range.from ?? '', upper),
+        ...ranged.all(calendar, 1, range.from?.slice(0, 10) ?? '', allDayUpper),
+      ].sort((a, b) => a.starts_at.localeCompare(b.starts_at) || a.id.localeCompare(b.id)).map(publicEvent);
+    },
     get,
     /** The calendar an event belongs to, or undefined when there is no such event. */
     calendarOf: (id: string) => findCalendar.get(id)?.calendar_id,
     create: create.immediate,
     edit: edit.immediate,
     erase: erase.immediate,
-    ownCalendars: (owner: string) => ownCalendars.all(owner),
-    visibleCalendars: (owner: string) => visibleCalendars.all(owner),
+    ownCalendars: (owner: string) => ownCalendars.all(owner, issuer),
+    visibleCalendars: (owner: string) => visibleCalendars.all(owner, issuer),
     allCalendars: () => allCalendars.all(),
     findStoredCalendar: (id: string) => findStoredCalendar.get(id),
     findCalendarByToken: (hash: string) => db.query<{ calendar_id: string }, [string]>(
@@ -439,24 +500,14 @@ export function openCalendar(filename: string, webhookEnabled: boolean) {
     },
     deleteCalendar: deleteCalendar.immediate,
     recordLogin: recordLogin.immediate,
-    saveLogin: (state: string, verifier: string, nonce: string) => {
-      db.query('DELETE FROM oidc_logins WHERE created_at < ?').run(Date.now() - 15 * 60_000);
-      if ((db.query<{ count: number }, []>('SELECT count(*) AS count FROM oidc_logins').get()?.count ?? 0) >= 1000) {
-        throw new HttpError(429, 'Too many sign-ins are in progress. Try again in a few minutes.');
-      }
-      db.query('INSERT INTO oidc_logins (state, verifier, nonce, created_at) VALUES (?, ?, ?, ?)').run(state, verifier, nonce, Date.now());
-    },
-    takeLogin: (state: string) => db.query<{ verifier: string; nonce: string }, [string, number]>(
-      'DELETE FROM oidc_logins WHERE state = ? AND created_at >= ? RETURNING verifier, nonce',
-    ).get(state, Date.now() - 15 * 60_000) ?? undefined,
     saveSession: (hash: string, session: UiSession) => {
       db.query('DELETE FROM ui_sessions WHERE expires_at < ?').run(Date.now());
-      db.query('INSERT INTO ui_sessions (token_hash, sub, name, shared_editor, expires_at) VALUES (?, ?, ?, ?, ?)')
-        .run(hash, session.sub, session.name, Number(session.shared_editor), session.expires_at);
+      db.query('INSERT INTO ui_sessions (token_hash, sub, name, shared_editor, expires_at, issuer) VALUES (?, ?, ?, ?, ?, ?)')
+        .run(hash, session.sub, session.name, Number(session.shared_editor), session.expires_at, session.issuer);
     },
     findSession(hash: string): UiSession | undefined {
       const row = db.query<Omit<UiSession, 'shared_editor'> & { shared_editor: number }, [string, number]>(
-        'SELECT sub, name, shared_editor, expires_at FROM ui_sessions WHERE token_hash = ? AND expires_at > ?',
+        'SELECT issuer, sub, name, shared_editor, expires_at FROM ui_sessions WHERE token_hash = ? AND expires_at > ?',
       ).get(hash, Date.now());
       return row ? { ...row, shared_editor: Boolean(row.shared_editor) } : undefined;
     },
@@ -505,16 +556,38 @@ export function openCalendar(filename: string, webhookEnabled: boolean) {
     },
     nextDelivery: (now: number) => nextDelivery.get(now),
     delivered: (id: string) => delivered.run(id),
-    retry: (id: string, attempts: number, when: number | null) => retry.run(attempts, when, id),
+    retry: (id: string, attempts: number, when: number | null) => retry.run(attempts, when, when === null ? Date.now() : null, id),
+    pruneDeliveries(now = Date.now()) {
+      db.query('DELETE FROM webhook_outbox WHERE next_attempt IS NULL AND failed_at < ?').run(now - 30 * 86_400_000);
+      db.exec(`DELETE FROM webhook_outbox WHERE next_attempt IS NULL AND id IN
+        (SELECT id FROM webhook_outbox WHERE next_attempt IS NULL ORDER BY failed_at DESC, rowid DESC LIMIT -1 OFFSET 1000)`);
+    },
+    calendarFeedCreatedAt: (id: string) => db.query<{ created_at: string }, [string]>(
+      'SELECT created_at FROM calendar_feed_tokens WHERE calendar_id = ?').get(id)?.created_at ?? null,
+    rotateCalendarFeed(id: string) {
+      const token = randomBytes(32).toString('base64url');
+      const created_at = new Date().toISOString();
+      db.query(`INSERT INTO calendar_feed_tokens VALUES (?, ?, ?) ON CONFLICT (calendar_id)
+        DO UPDATE SET token_hash = excluded.token_hash, created_at = excluded.created_at`)
+        .run(id, createHash('sha256').update(token).digest('hex'), created_at);
+      return { token, created_at };
+    },
+    revokeCalendarFeed: (id: string) => db.query('DELETE FROM calendar_feed_tokens WHERE calendar_id = ?').run(id),
+    validCalendarFeed(id: string, token: string) {
+      const row = db.query<{ token_hash: string }, [string]>('SELECT token_hash FROM calendar_feed_tokens WHERE calendar_id = ?').get(id);
+      const expected = row ? Buffer.from(row.token_hash, 'hex') : Buffer.alloc(32);
+      return timingSafeEqual(createHash('sha256').update(token).digest(), expected) && Boolean(row);
+    },
+    feedEtag(name: string, calendar = SHARED, pdfsign = false, publicUrl?: string) {
+      const since = new Date(Date.now() - 90 * 86_400_000).toISOString();
+      const stats = db.query(`SELECT count(*) AS n, sum(revision) AS revisions, max(updated_at) AS updated
+        FROM events WHERE calendar_id = ?1 AND (deleted_at IS NULL OR deleted_at >= ?2)
+          AND (?3 = 0 OR deleted_at IS NOT NULL OR ends_at >= ?2)`).get(calendar, since, Number(pdfsign));
+      return 'W/"' + createHash('sha256').update(JSON.stringify([name, calendar, pdfsign, publicUrl, stats])).digest('hex') + '"';
+    },
     snapshot(path: string) {
       db.query('VACUUM INTO ?').run(path);
-      // Restores require new sign-ins and new calendar API tokens.
-      const copy = new Database(path, { strict: true });
-      try {
-        copy.exec('DELETE FROM ui_sessions; DELETE FROM oidc_logins; DELETE FROM calendar_api_tokens; VACUUM;');
-      } finally {
-        copy.close();
-      }
+      scrubSnapshot(path);
     },
     close: () => db.close(),
   };

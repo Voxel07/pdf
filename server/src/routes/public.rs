@@ -349,14 +349,12 @@ async fn link_identify(
     if t.archived {
         return Err(AppError::new(StatusCode::GONE, "inactive", "this document is no longer available"));
     }
-    let person = match identify_by_name(&st.pool, &req.name, req.zip.as_deref()).await? {
+    let person = match identify_or_create_person(&st.pool, &req.name, req.zip.as_deref(), || {
+        limit_attempts(&st, "qr-new", &ip, 10)
+    }).await? {
         Identified::NeedZip => return Ok(Json(json!({ "result": "need_zip", "reason": "verify" }))),
         Identified::Person(p) => p,
-        Identified::New(name, zip) => {
-            // first-time signers become new people; bound how many one client can create
-            limit_attempts(&st, "qr-new", &ip, 10)?;
-            create_person(&st.pool, &name, None, Some(&zip)).await?
-        }
+        Identified::New(_, _) => unreachable!("creation is handled under the write lock"),
     };
     let subs: Vec<Submission> = sqlx::query_as(
         "SELECT * FROM submissions WHERE person_id = ? AND template_id = ? AND status != 'revoked' ORDER BY created_at DESC",
@@ -368,7 +366,7 @@ async fn link_identify(
     if let Some(s) = subs.iter().find(|s| validity(&t, s).valid) {
         let mut can_add_entries = false;
         if t.category == TemplateCategory::Handout {
-            let values = load_values(&st.pool, &s.id).await?;
+            let values = load_value_metadata(&st.pool, &s.id).await?;
             let rounds = load_rounds(&st.pool, &s.id).await?;
             can_add_entries = can_add_handout_entries(&t, s, &done_sections(&t, &values, &rounds));
         }

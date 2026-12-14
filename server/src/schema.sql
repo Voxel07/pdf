@@ -184,3 +184,9 @@ CREATE TABLE IF NOT EXISTS activity_log (
     message    TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_activity_level_time ON activity_log(level, created_at);
+
+-- Source lookups and template-scoped document operations also run on existing databases.
+CREATE INDEX IF NOT EXISTS idx_templates_source ON templates(source);
+CREATE INDEX IF NOT EXISTS idx_submissions_source ON submissions(source);
+CREATE INDEX IF NOT EXISTS idx_persons_email_lower ON persons(lower(email));
+CREATE INDEX IF NOT EXISTS idx_sub_template_status ON submissions(template_id, status, completed_at);

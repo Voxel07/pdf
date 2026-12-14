@@ -3,7 +3,7 @@
   import PdfPreview from '../../lib/PdfPreview.svelte';
   import ListPagination from '../../lib/ListPagination.svelte';
   import { pagedList, pageSize } from '../../lib/paged-list.svelte';
-  import { route, navigate } from '../../lib/router.svelte';
+  import { route } from '../../lib/router.svelte';
 
   const list = pagedList<SubmissionSummary>((s) => s.updated_at);
   const personId = $derived(route.query.get('person_id') ?? '');
@@ -53,27 +53,31 @@
   {#if list.items.length === 0 && !list.loading && !list.error}
     <p class="muted">No documents found.</p>
   {:else if list.items.length}
-    <table>
-      <thead><tr><th>Person</th><th>Template</th><th>Status</th><th>Signed</th><th>Valid until</th><th>Updated</th><th></th></tr></thead>
-      <tbody>
-        {#each list.items.slice((list.page - 1) * pageSize, list.page * pageSize) as s (s.id)}
-          <tr class="clickable" onclick={(e) => { if (!(e.target as Element).closest('a')) navigate(`/admin/submissions/${s.id}`); }}>
-            <td><a href="/admin/submissions?person_id={s.person_id}&person_name={encodeURIComponent(s.person_name)}">{s.person_name}</a></td>
-            <td>{s.template_name}</td>
-            <td><span class="badge {s.status}">{s.status}</span> {#if s.locked}<span class="badge locked">locked</span>{/if}</td>
-            <td>{fmtDate(s.completed_at)}</td>
-            <td>{s.valid_until ? fmtDate(s.valid_until) : s.status === 'completed' ? '∞' : '—'}</td>
-            <td class="muted">{fmtDate(s.updated_at)}</td>
-            <td style="text-align:right;white-space:nowrap">
-              <button class="small" title="Preview the PDF" onclick={(e) => { e.stopPropagation(); preview = s; }}>Preview</button>
-              <button class="small" onclick={(e) => { e.stopPropagation(); copy(s.url); }}>Copy link</button>
-            </td>
-          </tr>
-        {/each}
-      </tbody>
-    </table>
+    <!-- Keyboard focus lets users scroll wide tables with the arrow keys. -->
+    <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
+    <div class="table-scroll" role="region" aria-label="Documents table" tabindex="0">
+      <table>
+        <thead><tr><th>Person</th><th>Template</th><th>Status</th><th>Signed</th><th>Valid until</th><th>Updated</th><th></th></tr></thead>
+        <tbody>
+          {#each list.items.slice((list.page - 1) * pageSize, list.page * pageSize) as s (s.id)}
+            <tr>
+              <td><a href="/admin/submissions?person_id={s.person_id}&person_name={encodeURIComponent(s.person_name)}">{s.person_name}</a></td>
+              <td><a href="/admin/submissions/{s.id}">{s.template_name}</a></td>
+              <td><span class="badge {s.status}">{s.status}</span> {#if s.locked}<span class="badge locked">locked</span>{/if}</td>
+              <td>{fmtDate(s.completed_at)}</td>
+              <td>{s.valid_until ? fmtDate(s.valid_until) : s.status === 'completed' ? '∞' : '—'}</td>
+              <td class="muted">{fmtDate(s.updated_at)}</td>
+              <td style="text-align:right;white-space:nowrap">
+                <button class="small" title="Preview the PDF" onclick={(e) => { e.stopPropagation(); preview = s; }}>Preview</button>
+                <button class="small" onclick={(e) => { e.stopPropagation(); copy(s.url); }}>Copy link</button>
+              </td>
+            </tr>
+          {/each}
+        </tbody>
+      </table>
+    </div>
   {/if}
-  <ListPagination page={list.page} count={list.items.length} loading={list.loading} change={(p) => (list.page = p)} />
+  <ListPagination page={list.page} count={list.items.length} loading={list.loading} hasMore={list.hasMore} change={list.changePage} />
 </div>
 
 {#if preview}

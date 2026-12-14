@@ -2,11 +2,13 @@ import { admin } from './api';
 
 export const pageSize = 50;
 
-export function pagedList<T extends { id: string }>(cursorKey: (item: T) => string) {
+export function pagedList<T extends { id: string }>(cursorKey: (item: T) => string, { eager = false } = {}) {
   let items = $state<T[]>([]);
   let loading = $state(true);
   let error = $state('');
   let page = $state(1);
+  let hasMore = $state(false);
+  let nextPath: string | null = null;
   let generation = 0;
 
   async function load(path: string, resetPage = true) {
@@ -17,6 +19,8 @@ export function pagedList<T extends { id: string }>(cursorKey: (item: T) => stri
     }
     loading = true;
     error = '';
+    hasMore = false;
+    nextPath = null;
     const url = new URL(path, location.origin);
     url.searchParams.set('limit', String(pageSize));
     const seen = new Set<string>();
@@ -39,14 +43,51 @@ export function pagedList<T extends { id: string }>(cursorKey: (item: T) => stri
         }
         if (published) buffered = [];
         if (done) {
+          hasMore = false;
+          nextPath = null;
           page = Math.min(page, Math.max(1, Math.ceil(items.length / pageSize)));
           break;
         }
         const last = batch[batch.length - 1];
         url.searchParams.set('after_key', cursorKey(last));
         url.searchParams.set('after_id', last.id);
+        nextPath = url.pathname + url.search;
+        hasMore = true;
+        if (published && !eager) break;
         await new Promise((resolve) => setTimeout(resolve, 0));
       }
+    } catch (e) {
+      if (current === generation) error = e instanceof Error ? e.message : String(e);
+    } finally {
+      if (current === generation) loading = false;
+    }
+  }
+
+  async function changePage(value: number) {
+    if (value < 1 || loading) return;
+    if ((value - 1) * pageSize < items.length) {
+      page = value;
+      return;
+    }
+    if (!nextPath) return;
+    const current = generation;
+    const path = nextPath;
+    loading = true;
+    error = '';
+    try {
+      const batch = await admin.get<T[]>(path);
+      if (current !== generation) return;
+      const seen = new Set(items.map((item) => item.id));
+      items.push(...batch.filter((item) => !seen.has(item.id)));
+      hasMore = batch.length === pageSize;
+      if (hasMore) {
+        const last = batch[batch.length - 1];
+        const url = new URL(path, location.origin);
+        url.searchParams.set('after_key', cursorKey(last));
+        url.searchParams.set('after_id', last.id);
+        nextPath = url.pathname + url.search;
+      } else nextPath = null;
+      page = Math.min(value, Math.max(1, Math.ceil(items.length / pageSize)));
     } catch (e) {
       if (current === generation) error = e instanceof Error ? e.message : String(e);
     } finally {
@@ -59,7 +100,9 @@ export function pagedList<T extends { id: string }>(cursorKey: (item: T) => stri
     get loading() { return loading; },
     get error() { return error; },
     get page() { return page; },
+    get hasMore() { return hasMore; },
     set page(value: number) { page = value; },
+    changePage,
     load,
     cancel() { generation++; },
   };
