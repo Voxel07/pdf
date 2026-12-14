@@ -286,8 +286,9 @@ export function openCalendar(filename: string, webhookEnabled: boolean, issuer =
   const ranged = db.query<StoredEvent, [string, number, string, string]>(`
     SELECT * FROM events WHERE calendar_id = ?1 AND all_day = ?2 AND deleted_at IS NULL
       AND ends_at > ?3 AND starts_at < ?4 ORDER BY starts_at, id`);
-  const feed = db.query<StoredEvent, [string, string]>(
-    'SELECT * FROM events WHERE calendar_id = ?1 AND (deleted_at IS NULL OR deleted_at >= ?2) ORDER BY starts_at, id',
+  // Subscribers replace their copy with each download, so deleted events are left out rather than sent as cancelled.
+  const feed = db.query<StoredEvent, [string, number, string]>(
+    'SELECT * FROM events WHERE calendar_id = ?1 AND deleted_at IS NULL AND (?2 = 0 OR ends_at >= ?3) ORDER BY starts_at, id',
   );
   const enqueue = db.query('INSERT INTO webhook_outbox (id, type, body, next_attempt) VALUES (?, ?, ?, ?)');
   const nextDelivery = db.query<Delivery, [number]>(`
@@ -533,10 +534,10 @@ export function openCalendar(filename: string, webhookEnabled: boolean, issuer =
     renderFeed(name: string, { calendar: calendarId = SHARED, pdfsign = false, publicUrl }: {
       calendar?: string; pdfsign?: boolean; publicUrl?: string;
     } = {}) {
-      const calendar = ical({ name, prodId: pdfsign ? '-//pdfsign//Events//EN' : '-//DIY Calendar//Calendar//EN' });
+      // ical-generator adds the leading '-' of the PRODID. ttl suggests an hourly refresh to clients that honor it.
+      const calendar = ical({ name, prodId: pdfsign ? '//pdfsign//Events//EN' : '//DIY Calendar//Calendar//EN', ttl: 60 * 60 });
       const retainedSince = new Date(Date.now() - 90 * 86_400_000).toISOString();
-      for (const row of feed.all(calendarId, retainedSince)) {
-        if (pdfsign && Date.parse(row.ends_at) < Date.parse(retainedSince) && !row.deleted_at) continue;
+      for (const row of feed.all(calendarId, Number(pdfsign), retainedSince)) {
         calendar.createEvent({
           id: `${row.id}@${pdfsign ? 'pdfsign' : 'diy-calendar'}`,
           start: new Date(row.starts_at),
@@ -548,7 +549,7 @@ export function openCalendar(filename: string, webhookEnabled: boolean, issuer =
           stamp: new Date(row.updated_at),
           lastModified: new Date(row.updated_at),
           sequence: row.revision,
-          status: row.deleted_at || row.status === 'cancelled' ? ICalEventStatus.CANCELLED : ICalEventStatus.CONFIRMED,
+          status: row.status === 'cancelled' ? ICalEventStatus.CANCELLED : ICalEventStatus.CONFIRMED,
           url: pdfsign && publicUrl ? `${publicUrl}/?calendar=shared&event=${row.id}` : undefined,
         });
       }
@@ -581,8 +582,7 @@ export function openCalendar(filename: string, webhookEnabled: boolean, issuer =
     feedEtag(name: string, calendar = SHARED, pdfsign = false, publicUrl?: string) {
       const since = new Date(Date.now() - 90 * 86_400_000).toISOString();
       const stats = db.query(`SELECT count(*) AS n, sum(revision) AS revisions, max(updated_at) AS updated
-        FROM events WHERE calendar_id = ?1 AND (deleted_at IS NULL OR deleted_at >= ?2)
-          AND (?3 = 0 OR deleted_at IS NOT NULL OR ends_at >= ?2)`).get(calendar, since, Number(pdfsign));
+        FROM events WHERE calendar_id = ?1 AND deleted_at IS NULL AND (?3 = 0 OR ends_at >= ?2)`).get(calendar, since, Number(pdfsign));
       return 'W/"' + createHash('sha256').update(JSON.stringify([name, calendar, pdfsign, publicUrl, stats])).digest('hex') + '"';
     },
     snapshot(path: string) {

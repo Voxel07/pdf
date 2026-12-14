@@ -123,12 +123,10 @@ test('conditional private feeds detect creates, every revision, deletion and tom
     await f.api('/events/' + first.id, { method: 'DELETE' });
     const deleted = await get(secondTag);
     expect(deleted.status).toBe(200);
-    expect(await deleted.text()).toContain('STATUS:CANCELLED');
-    const deletedTag = deleted.headers.get('ETag')!;
-    const db = new Database(f.filename);
-    db.query('UPDATE events SET deleted_at = ? WHERE id = ?').run('2000-01-01T00:00:00.000Z', first.id);
-    db.close();
-    expect((await get(deletedTag)).status).toBe(200);
+    const deletedFeed = await deleted.text();
+    expect(deletedFeed).not.toContain(first.id);
+    expect(deletedFeed).toContain(second.id);
+    expect((await get(deleted.headers.get('ETag')!)).status).toBe(304);
   } finally { await f.close(); }
 });
 

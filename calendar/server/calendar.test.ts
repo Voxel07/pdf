@@ -97,9 +97,10 @@ test('event writes update the subscription and persist webhook retries across re
     expect((await api('/events/' + id, { method: 'DELETE' })).status).toBe(204);
     expect((await api('/events/' + id)).status).toBe(404);
     const deletedFeed = await rawFeed();
-    expect(deletedFeed).toContain(`UID:${id}@diy-calendar`);
-    expect(deletedFeed).toContain('STATUS:CANCELLED');
-    expect(deletedFeed).toContain('SEQUENCE:2');
+    expect(deletedFeed).not.toContain(`UID:${id}@diy-calendar`);
+    expect(deletedFeed).toContain('PRODID:-//DIY Calendar//Calendar//EN\r\n');
+    expect(deletedFeed).toContain('REFRESH-INTERVAL;VALUE=DURATION:PT1H\r\n');
+    expect(deletedFeed).toContain('X-PUBLISHED-TTL:PT1H\r\n');
 
     await waitFor(4);
     expect(messages.map(({ body }) => JSON.parse(body).type)).toEqual([

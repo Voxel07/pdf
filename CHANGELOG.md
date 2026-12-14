@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.0.9] - 2026-12-14
+
+### Changed
+
+- Calendar feeds no longer include deleted events marked as cancelled, so deleted events disappear from subscribed Google and Apple calendars at their next refresh. Cancelled events are still included as cancelled.
+- Calendar feeds ask subscribing apps to refresh every hour (`REFRESH-INTERVAL` and `X-PUBLISHED-TTL`). Google Calendar keeps its own refresh schedule.
+
+### Fixed
+
+- Calendar feeds send a valid `PRODID` without a doubled leading dash.
+
 ## [0.0.8] - 2026-12-14
 
 ### Upgrading
