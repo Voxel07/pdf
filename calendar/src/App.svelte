@@ -1,19 +1,21 @@
 <script lang="ts">
   import { onMount, tick } from 'svelte';
   import { request, SignInRequired } from './lib/api';
+  import DateInput from './lib/DateInput.svelte';
   import { dateKey, groupEventsByDay, isoFromInput, localDate, localInput, monthDays, moveDay } from './lib/dates';
+  import { formatDate, formatTime, isoToText, textToIso } from './lib/datetime';
   import type { CalendarEvent, CalendarInfo, EventInput, UiSessionInfo } from './lib/events';
   import Snackbar from './lib/Snackbar.svelte';
+  import TimeInput from './lib/TimeInput.svelte';
   import { nextTheme, theme } from './lib/theme.svelte';
 
   const SELECTED_KEY = 'diy-calendar-selected';
   const EVENT_LINK_KEY = 'diy-calendar-event-link';
   const today = dateKey(new Date());
   const monthLabel = new Intl.DateTimeFormat(undefined, { month: 'long', year: 'numeric' });
-  const dayLabel = new Intl.DateTimeFormat(undefined, { weekday: 'long', month: 'long', day: 'numeric' });
-  const shortDay = new Intl.DateTimeFormat(undefined, { month: 'short', day: 'numeric' });
-  const eventTime = new Intl.DateTimeFormat(undefined, { hour: 'numeric', minute: '2-digit' });
-  // Dates follow the browser locale; action text remains English. Start with a known Monday.
+  const weekday = new Intl.DateTimeFormat(undefined, { weekday: 'long' });
+  const dayLabel = (day: string) => `${weekday.format(localDate(day))}, ${formatDate(localDate(day))}`;
+  // Weekday and month names follow the browser locale; action text remains English. Start with a known Monday.
   const weekdayLabel = new Intl.DateTimeFormat(undefined, { weekday: 'short' });
   const weekdays = Array.from({ length: 7 }, (_, index) => weekdayLabel.format(new Date(2026, 0, 5 + index)));
   const timeZone = Intl.DateTimeFormat().resolvedOptions().timeZone;
@@ -57,7 +59,7 @@
   let tokenDialog = $state<HTMLDialogElement>();
   let feedInput = $state<HTMLInputElement>();
   let editing = $state<CalendarEvent>();
-  let form = $state({ title: '', location: '', description: '', allDay: false, start: '', end: '' });
+  let form = $state({ title: '', location: '', description: '', allDay: false, startDate: '', startTime: '', endDate: '', endTime: '' });
   let saving = $state(false);
   let editorError = $state('');
   let confirmation = $state<'delete' | 'cancel'>();
@@ -201,13 +203,13 @@
     if (event.status === 'cancelled') return 'Cancelled';
     if (event.all_day) {
       const last = moveDay(event.ends_at, -1);
-      return last === event.starts_at ? 'All day' : `All day · ${shortDay.format(localDate(event.starts_at))} – ${shortDay.format(localDate(last))}`;
+      return last === event.starts_at ? 'All day' : `All day · ${formatDate(localDate(event.starts_at))} – ${formatDate(localDate(last))}`;
     }
     const start = new Date(event.starts_at);
     const end = new Date(event.ends_at);
-    if (dateKey(start) === day && dateKey(end) === day) return eventTime.formatRange(start, end);
-    if (dateKey(start) === day) return `From ${eventTime.format(start)}`;
-    if (dateKey(end) === day) return `Until ${eventTime.format(end)}`;
+    if (dateKey(start) === day && dateKey(end) === day) return `${formatTime(start)} – ${formatTime(end)}`;
+    if (dateKey(start) === day) return `From ${formatTime(start)}`;
+    if (dateKey(end) === day) return `Until ${formatTime(end)}`;
     return 'Continues all day';
   }
 
@@ -257,25 +259,26 @@
   function openEditor(event?: CalendarEvent, preset?: { start: string; end: string; allDay: boolean }) {
     editing = event;
     if (event) {
+      const [startDate, startTime = '09:00'] = (event.all_day ? event.starts_at : localInput(new Date(event.starts_at))).split('T');
+      const [endDate, endTime = '10:00'] = (event.all_day ? moveDay(event.ends_at, -1) : localInput(new Date(event.ends_at))).split('T');
       form = {
         title: event.title,
         description: event.description,
         location: event.location,
         allDay: event.all_day,
-        start: event.all_day ? event.starts_at : localInput(new Date(event.starts_at)),
-        end: event.all_day ? moveDay(event.ends_at, -1) : localInput(new Date(event.ends_at)),
+        startDate, startTime, endDate, endTime,
       };
     } else {
       const start = preset?.start ?? selectedDay;
-      const end = preset?.end ?? start;
-      const allDay = preset?.allDay ?? false;
       form = {
         title: '',
         description: '',
         location: '',
-        allDay,
-        start: allDay ? start : start + 'T09:00',
-        end: allDay ? end : end + 'T10:00',
+        allDay: preset?.allDay ?? false,
+        startDate: start,
+        startTime: '09:00',
+        endDate: preset?.end ?? start,
+        endTime: '10:00',
       };
     }
     createRequest = undefined;
@@ -283,17 +286,6 @@
     confirmation = undefined;
     editor?.showModal();
     if (!event) queueMicrotask(() => document.getElementById('event-title')?.focus());
-  }
-
-  function setAllDay(checked: boolean) {
-    form.allDay = checked;
-    if (checked) {
-      form.start = form.start.slice(0, 10);
-      form.end = form.end.slice(0, 10);
-    } else {
-      form.start += 'T09:00';
-      form.end += 'T10:00';
-    }
   }
 
   async function saveEvent(event: SubmitEvent) {
@@ -309,8 +301,8 @@
         location: form.location,
         all_day: form.allDay,
         status: editing?.status ?? 'scheduled',
-        starts_at: form.allDay ? form.start : isoFromInput(form.start, editing?.all_day === false ? editing.starts_at : undefined),
-        ends_at: form.allDay ? moveDay(form.end, 1) : isoFromInput(form.end, editing?.all_day === false ? editing.ends_at : undefined),
+        starts_at: form.allDay ? form.startDate : isoFromInput(`${form.startDate}T${form.startTime}`, editing?.all_day === false ? editing.starts_at : undefined),
+        ends_at: form.allDay ? moveDay(form.endDate, 1) : isoFromInput(`${form.endDate}T${form.endTime}`, editing?.all_day === false ? editing.ends_at : undefined),
       };
       const body = JSON.stringify(input);
       let saved: CalendarEvent;
@@ -624,39 +616,31 @@
           {#each weekdays as day (day)}<span>{day}</span>{/each}
         </div>
         <div
-          class="month-grid"
-          class:dragging={range}
-          class:creatable={writable}
+          class={['month-grid', { dragging: range, creatable: writable }]}
           bind:this={grid}
         >
           {#each visibleDays as day (day.key)}
             <div
-              class="day"
+              class={['day', { outside: !day.inMonth, selected: day.key === selectedDay, 'in-range': range && day.key >= range[0] && day.key <= range[1] }]}
               data-day={day.key}
-              class:outside={!day.inMonth}
-              class:selected={day.key === selectedDay}
-              class:in-range={range && day.key >= range[0] && day.key <= range[1]}
             >
               <button
-                class="day-number"
-                class:current={day.key === today}
+                class={['day-number', { current: day.key === today }]}
                 aria-pressed={day.key === selectedDay}
                 aria-current={day.key === today ? 'date' : undefined}
-                aria-label={`${dayLabel.format(localDate(day.key))}, ${eventsLoading ? 'loading events' : loadError ? 'events unavailable' : `${day.events.length} ${day.events.length === 1 ? 'event' : 'events'}`}`}
+                aria-label={`${dayLabel(day.key)}, ${eventsLoading ? 'loading events' : loadError ? 'events unavailable' : `${day.events.length} ${day.events.length === 1 ? 'event' : 'events'}`}`}
                 onclick={() => activateDay(day.key)}
               >
                 <span class="day-number-value">{Number(day.key.slice(-2))}</span>
                 <span class="day-indicators" aria-hidden="true">
-                  {#each day.events.slice(0, 3) as event (event.id)}<span class="day-indicator" class:cancelled={event.status === 'cancelled'}></span>{/each}
+                  {#each day.events.slice(0, 3) as event (event.id)}<span class={['day-indicator', { cancelled: event.status === 'cancelled' }]}></span>{/each}
                   {#if day.events.length > 3}<span class="day-more">+</span>{/if}
                 </span>
               </button>
               {#if eventsLoading && day.events.length === 0}<span class="day-loading" aria-hidden="true"></span>{/if}
               {#each day.events.slice(0, 2) as event (event.id)}
                 <button
-                  class="event-chip"
-                  class:all-day={event.all_day}
-                  class:cancelled={event.status === 'cancelled'}
+                  class={['event-chip', { 'all-day': event.all_day, cancelled: event.status === 'cancelled' }]}
                   title={event.title}
                   onclick={() => { select(day.key); openEditor(event); }}
                 >
@@ -674,7 +658,7 @@
       <aside class="agenda" aria-label="Daily agenda">
         <header>
           <div>
-            <h3>{dayLabel.format(localDate(selectedDay))}</h3>
+            <h3>{dayLabel(selectedDay)}</h3>
             <p>{timeZone.replaceAll('_', ' ')}</p>
           </div>
           {#if writable}
@@ -691,7 +675,7 @@
           <ul>
             {#each agenda as event (event.id)}
               <li>
-                <button class="agenda-event" class:cancelled={event.status === 'cancelled'} onclick={() => openEditor(event)}>
+                <button class={['agenda-event', { cancelled: event.status === 'cancelled' }]} onclick={() => openEditor(event)}>
                   <span class="agenda-time">{eventHours(event, selectedDay)}</span>
                   <strong>{event.title}</strong>
                   {#if event.location}<span class="agenda-location">{event.location}</span>{/if}
@@ -714,23 +698,21 @@
       <fieldset disabled={!writable}>
         <label for="event-title">Title</label>
         <input id="event-title" bind:value={form.title} maxlength="160" required />
-        <label class="checkbox"><input type="checkbox" checked={form.allDay} onchange={(event) => setAllDay(event.currentTarget.checked)} /> All day</label>
+        <label class="checkbox"><input type="checkbox" bind:checked={form.allDay} /> All day</label>
         <div class="date-fields">
           <div>
             <label for="event-start">Starts</label>
-            {#if form.allDay}
-              <input id="event-start" type="date" bind:value={form.start} required />
-            {:else}
-              <input id="event-start" type="datetime-local" bind:value={form.start} required />
-            {/if}
+            <div class="date-time">
+              <DateInput id="event-start" bind:value={form.startDate} required />
+              {#if !form.allDay}<TimeInput label="Start time" bind:value={form.startTime} required />{/if}
+            </div>
           </div>
           <div>
             <label for="event-end">Ends</label>
-            {#if form.allDay}
-              <input id="event-end" type="date" bind:value={form.end} min={form.start} required />
-            {:else}
-              <input id="event-end" type="datetime-local" bind:value={form.end} required />
-            {/if}
+            <div class="date-time">
+              <DateInput id="event-end" bind:value={form.endDate} min={textToIso(isoToText(form.startDate))} required />
+              {#if !form.allDay}<TimeInput label="End time" bind:value={form.endTime} required />{/if}
+            </div>
           </div>
         </div>
         <label for="event-location">Location</label>

@@ -159,6 +159,11 @@ pub fn parse_ts(s: &str) -> Option<chrono::DateTime<chrono::Utc>> {
     chrono::DateTime::parse_from_rfc3339(s).ok().map(|d| d.with_timezone(&chrono::Utc))
 }
 
+/// An RFC 3339 timestamp for people to read, e.g. `24.12.2026 18:05:09 UTC`.
+pub fn display_ts(s: &str) -> String {
+    parse_ts(s).map_or_else(|| s.to_string(), |d| d.format("%d.%m.%Y %H:%M:%S UTC").to_string())
+}
+
 /// Normalizes a name for the second-factor comparison: Unicode NFKD, diacritics removed,
 /// lower case, whitespace collapsed and German transliterations folded, so
 /// "  José  Müller " == "jose muller" == "Jose Mueller" and "Strauß" == "Strauss".
@@ -296,6 +301,13 @@ pub fn client_ip(headers: &axum::http::HeaderMap, peer: Option<std::net::IpAddr>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn timestamps_are_shown_as_day_month_year_in_24h_utc() {
+        assert_eq!(display_ts("2026-12-24T18:05:09Z"), "24.12.2026 18:05:09 UTC");
+        assert_eq!(display_ts("2026-12-25T00:05:09+01:00"), "24.12.2026 23:05:09 UTC");
+        assert_eq!(display_ts("unknown"), "unknown");
+    }
 
     #[test]
     fn forwarded_headers_need_a_trusted_peer() {

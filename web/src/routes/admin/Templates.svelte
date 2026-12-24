@@ -97,12 +97,12 @@
           {#each list as t (t.id)}
             <tr>
               <td><a href="/admin/templates/{t.id}"><b>{t.name}</b></a> {#if t.category === 'handout'}<span class="badge accent">Hand-out log</span>{/if} {#if t.archived}<span class="badge">archived</span>{/if} {#if t.source}<span class="badge accent">imported</span>{/if}</td>
-              <td><code>{t.slug}</code></td>
-              <td>{t.fields.length}</td>
-              <td>{t.sections.length}</td>
-              <td>{t.validity_days ? `${t.validity_days} days` : 'forever'}</td>
-              <td><a href="/admin/submissions?template_id={t.id}">{t.submission_count ?? 0}</a></td>
-              <td class="muted">{fmtDate(t.updated_at)}</td>
+              <td data-label="Slug (API)"><code>{t.slug}</code></td>
+              <td data-label="Fields">{t.fields.length}</td>
+              <td data-label="Sections">{t.sections.length}</td>
+              <td data-label="Valid for">{t.validity_days ? `${t.validity_days} days` : 'forever'}</td>
+              <td data-label="Documents"><a href="/admin/submissions?template_id={t.id}">{t.submission_count ?? 0}</a></td>
+              <td data-label="Updated" class="muted">{fmtDate(t.updated_at)}</td>
             </tr>
           {/each}
         </tbody>

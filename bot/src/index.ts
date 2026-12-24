@@ -49,7 +49,12 @@ const guildAllowed = (guildId: string | null) => !config.guildId || !guildId || 
 type Purpose = string;
 const templateFor = (p: Purpose) => (p === 'event' ? config.eventTemplate : p === 'equip' ? config.equipmentTemplate : p.slice(4));
 
-const fmt = (d?: string | null) => (d ? `<t:${Math.floor(new Date(d).getTime() / 1000)}:D>` : 'forever');
+/** dd.mm.yyyy in the bot's `TZ`. Discord's own timestamps would follow each reader's locale. */
+function fmt(iso?: string | null) {
+  if (!iso) return 'forever';
+  const d = new Date(iso);
+  return `${String(d.getDate()).padStart(2, '0')}.${String(d.getMonth() + 1).padStart(2, '0')}.${d.getFullYear()}`;
+}
 
 function linkRow(url: string, label = 'Open document') {
   return new ActionRowBuilder<ButtonBuilder>().addComponents(new ButtonBuilder().setStyle(ButtonStyle.Link).setURL(url).setLabel(label));

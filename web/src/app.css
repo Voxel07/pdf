@@ -133,6 +133,8 @@ label.inline { display: inline-flex; align-items: center; gap: 6px; color: var(-
 .field { margin-bottom: 12px; }
 .row { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
 .row > .grow { flex: 1; }
+.page-head { margin-bottom: 14px; }
+.page-head h1 { margin: 0; }
 .grid2 { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 10px; }
 .spacer { flex: 1; }
 
@@ -146,6 +148,8 @@ label.inline { display: inline-flex; align-items: center; gap: 6px; color: var(-
 table { width: 100%; border-collapse: collapse; }
 th, td { text-align: left; padding: 8px 10px; border-bottom: 1px solid var(--border); vertical-align: middle; }
 th { font-size: 0.8rem; text-transform: uppercase; letter-spacing: 0.03em; color: var(--muted); font-weight: 600; }
+/* signatures are dark ink on a transparent image: keep them on white paper in the dark theme */
+img.signature { background: #fff; border-radius: 4px; padding: 3px 6px; }
 tr.clickable { cursor: pointer; }
 tr.clickable:hover td { background: var(--row-hover); }
 
@@ -180,6 +184,24 @@ pre { max-width: 100%; overflow-x: auto; }
 .table-scroll > table { min-width: 600px; overflow-wrap: normal; }
 .table-scroll th, .table-scroll .badge { white-space: nowrap; }
 .table-scroll:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
+/* Small screens: each table row becomes a block of "column: value" lines, so no value or
+   button is hidden off-screen. Cells name their column in data-label. */
+@media (max-width: 800px) {
+  .table-scroll { overflow-x: visible; }
+  .table-scroll > table { min-width: 0; }
+  .table-scroll > table, .table-scroll tbody, .table-scroll tr, .table-scroll td { display: block; }
+  .table-scroll thead { display: block; }
+  .table-scroll thead:not(:has(button)), .table-scroll th:not(:has(button)) { display: none; }
+  .table-scroll thead tr { display: flex; flex-wrap: wrap; padding: 0; }
+  .table-scroll th { border: 0; padding: 0 16px 0 0; }
+  .table-scroll tr { border-bottom: 1px solid var(--border); padding: 8px 0; }
+  .table-scroll tbody tr:last-child { border-bottom: 0; }
+  .table-scroll td { border: 0; padding: 4px 0; text-align: left !important; overflow-wrap: anywhere; }
+  .table-scroll td.wide-only { display: none; }
+  .table-scroll td:has(> a) { padding: 0; }
+  .table-scroll td[data-label] { position: relative; padding-left: 110px; min-height: 30px; }
+  .table-scroll td[data-label]::before { content: attr(data-label); position: absolute; left: 0; top: 50%; transform: translateY(-50%); width: 100px; color: var(--muted); font-size: 0.85rem; }
+}
 dialog.modal { border: 0; margin: auto; max-width: calc(100% - 24px); max-height: calc(100dvh - 24px); overflow: auto; }
 dialog.modal::backdrop { background: var(--backdrop); }
 :focus-visible { outline: 2px solid var(--accent-text); outline-offset: 2px; }

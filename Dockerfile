@@ -1,5 +1,5 @@
 # --- frontend -------------------------------------------------------------------------
-FROM oven/bun:1.4.5 AS web
+FROM oven/bun:1.5.0 AS web
 WORKDIR /web
 COPY web/package.json web/bun.lock ./
 RUN bun install --frozen-lockfile

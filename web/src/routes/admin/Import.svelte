@@ -1,6 +1,6 @@
 <script lang="ts">
   import { onDestroy } from 'svelte';
-  import { admin } from '../../lib/api';
+  import { admin, fmtDateTime } from '../../lib/api';
   import ExportPanel from './ExportPanel.svelte';
 
   interface ImportReport {
@@ -125,7 +125,7 @@
         <thead><tr><th></th><th>Name</th><th>Folder</th><th>Fields</th><th>Documents</th></tr></thead>
         <tbody>
           {#each templates as t (t.id)}
-            <tr><td><input type="checkbox" bind:checked={picked[t.id]} /></td><td>{t.name}</td><td class="muted">{t.folder ?? ''}</td><td>{t.fields}</td><td>{t.documents}</td></tr>
+            <tr><td><input type="checkbox" bind:checked={picked[t.id]} /></td><td data-label="Name">{t.name}</td><td data-label="Folder" class="muted">{t.folder ?? ''}</td><td data-label="Fields">{t.fields}</td><td data-label="Documents">{t.documents}</td></tr>
           {/each}
         </tbody>
       </table>
@@ -145,7 +145,7 @@
       <h2 class="grow">{progress.running ? 'Importing…' : progress.error ? 'Import stopped' : 'Import finished'}</h2>
       <a class="small" href="/admin/activity?category=import">Activity log</a>
     </div>
-    <div class="progress" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow={Math.round(fraction * 100)} class:done={!progress.running} class:failed={!!progress.error || r.submissions_failed > 0}>
+    <div class={['progress', { done: !progress.running, failed: !!progress.error || r.submissions_failed > 0 }]} role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow={Math.round(fraction * 100)}>
       <div class="bar" style:width="{(fraction * 100).toFixed(1)}%"></div>
     </div>
     <p class="small muted" style="margin-top:6px">
@@ -154,13 +154,13 @@
         {#if progress.total}· submission {progress.done} of {progress.total}{/if}
         · {progress.phase}
       {:else}
-        Started by {progress.started_by ?? '—'}, finished {progress.finished_at ? new Date(progress.finished_at).toLocaleString() : '—'}
+        Started by {progress.started_by ?? '—'}, finished {fmtDateTime(progress.finished_at)}
       {/if}
     </p>
     {#if progress.error}<div class="error">{progress.error}</div>{/if}
     <p>Templates created: <b>{r.templates_created}</b>, reused: {r.templates_reused}<br />
       Submissions imported: <b>{r.submissions_imported}</b>, already imported: {r.submissions_existing}, not completed yet: {r.submissions_incomplete},
-      failed: <b class:err={r.submissions_failed > 0}>{r.submissions_failed}</b><br />
+      failed: <b class={{ err: r.submissions_failed > 0 }}>{r.submissions_failed}</b><br />
       People created: {r.persons_created}, matched by name: {r.persons_matched_by_name}, original PDFs saved: {r.originals_saved}</p>
     {#if r.submissions_failed > 0 && !progress.running}
       <div class="error">{r.submissions_failed} submission(s) could not be imported. The reasons are listed below and in the activity log; run the import again to retry them.</div>

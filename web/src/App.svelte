@@ -7,7 +7,9 @@
   // Derived promises remain stable while navigating within the same route family.
   const signRoute = $derived(signToken ? import('./routes/Sign.svelte') : null);
   const publicRoute = $derived(linkToken ? import('./routes/PublicLink.svelte') : null);
-  const inAdmin = $derived(route.path.startsWith('/admin'));
+  // where the sign-in tab of the "session has ended" dialog arrives
+  const signedInRoute = $derived(route.path === '/admin/signed-in' ? import('./routes/admin/SignedIn.svelte') : null);
+  const inAdmin = $derived(route.path.startsWith('/admin') && !signedInRoute);
   const adminRoute = $derived(inAdmin ? import('./routes/admin/AdminApp.svelte') : null);
 </script>
 
@@ -27,6 +29,8 @@
   {:catch}
     <p class="error" role="alert">The name page could not be loaded. Please reload.</p>
   {/await}
+{:else if signedInRoute}
+  {#await signedInRoute then module}<module.default />{/await}
 {:else if route.path.startsWith('/admin')}
   {#await adminRoute}
     <p class="muted" style="padding:40px">Loading…</p>

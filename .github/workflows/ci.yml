@@ -23,7 +23,7 @@ jobs:
 
   test-web:
     runs-on: ubuntu-latest
-    container: oven/bun:1.4.5
+    container: oven/bun:1.5.0
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -37,7 +37,7 @@ jobs:
 
   test-bot:
     runs-on: ubuntu-latest
-    container: oven/bun:1.4.5
+    container: oven/bun:1.5.0
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -50,7 +50,7 @@ jobs:
 
   test-calendar:
     runs-on: ubuntu-latest
-    container: oven/bun:1.4.5
+    container: oven/bun:1.5.0
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -78,7 +78,7 @@ jobs:
           cargo audit
       - name: Audit web, bot and calendar dependencies
         run: |
-          curl -fsSL https://bun.sh/install | bash -s "bun-v1.4.5"
+          curl -fsSL https://bun.sh/install | bash -s "bun-v1.5.0"
           for dir in web bot calendar; do (cd "$dir" && ~/.bun/bin/bun audit); done
 
   publish:

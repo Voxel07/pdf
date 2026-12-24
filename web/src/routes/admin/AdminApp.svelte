@@ -1,6 +1,8 @@
 <script lang="ts">
   import { admin } from '../../lib/api';
+  import { relogin } from '../../lib/relogin.svelte';
   import { route } from '../../lib/router.svelte';
+  import SessionExpired from '../../lib/SessionExpired.svelte';
   import { session, isAdmin } from '../../lib/session.svelte';
   import Dashboard from './Dashboard.svelte';
   import Templates from './Templates.svelte';
@@ -17,14 +19,7 @@
   import { theme, nextTheme } from '../../lib/theme.svelte';
 
   let error = $state('');
-  let navigation = $state<HTMLElement>();
-  $effect(() => {
-    route.path;
-    const selected = navigation?.querySelector<HTMLElement>('a.active');
-    if (navigation && selected && window.matchMedia('(max-width: 1350px)').matches) {
-      navigation.scrollLeft = selected.offsetLeft - navigation.clientWidth / 2 + selected.clientWidth / 2;
-    }
-  });
+  let menuOpen = $state(false); // below 1280px the links are behind a Menu button
 
   admin
     .get('/me')
@@ -54,21 +49,26 @@
 {#if !session.user}
   <p class="muted" style="padding:40px">{error || 'Loading…'}</p>
 {:else}
-  <div class="shell" class:wide={!!editorId}>
-    <nav bind:this={navigation} aria-label="Admin navigation">
+  <div class={['shell', { wide: !!editorId }]}>
+    <nav class={{ open: menuOpen }} aria-label="Admin navigation">
       <div class="logo" title="version {session.version}">✍️ pdfsign <span class="ver">{session.version}</span></div>
-      {#each nav.filter((n) => n[2] !== 'admin' || isAdmin()) as [href, label]}
-        <a {href} class:active={href === '/admin' ? sub === '/admin' : sub.startsWith(href)}>{label}</a>
-      {/each}
+      <button class="menu" aria-expanded={menuOpen} aria-controls="admin-menu" onclick={() => (menuOpen = !menuOpen)}>{menuOpen ? '✕ Close' : '☰ Menu'}</button>
+      <div class="links" id="admin-menu">
+        {#each nav.filter((n) => n[2] !== 'admin' || isAdmin()) as [href, label]}
+          <a {href} class={{ active: href === '/admin' ? sub === '/admin' : sub.startsWith(href) }} onclick={() => (menuOpen = false)}>{label}</a>
+        {/each}
+      </div>
       <span class="spacer"></span>
-      <a href="/admin/activity" class="bell" class:active={sub === '/admin/activity'} aria-label="Activity log" title="Activity log">
+      <a href="/admin/activity" class={['bell', { active: sub === '/admin/activity' }]} aria-label="Activity log" title="Activity log" onclick={() => (menuOpen = false)}>
         <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
           <path d="M18 8a6 6 0 0 0-12 0c0 7-3 8-3 9h18c0-1-3-2-3-9ZM10 20a2.2 2.2 0 0 0 4 0"/>
         </svg>
       </a>
+      <div class="user">
       <span class="small muted">{session.user.name || session.user.username} · <span class="badge accent">{session.user.role}</span></span>
       <button class="small ghost" onclick={nextTheme} title="Theme: {theme.choice} (click to change)" aria-label="Change theme, currently {theme.choice}">{theme.choice === 'dark' ? '🌙' : theme.choice === 'light' ? '☀️' : '🖥️'}</button>
       <a class="btn small" href="/auth/logout" data-external>Log out</a>
+      </div>
     </nav>
     <div class="content">
       {#if editorId}
@@ -99,6 +99,7 @@
     </div>
   </div>
 {/if}
+{#if relogin.open}<SessionExpired />{/if}
 
 <style>
   nav { display: flex; align-items: center; gap: 4px; background: var(--panel); border-bottom: 1px solid var(--border); padding: 8px 18px; flex-wrap: wrap; position: sticky; top: 0; z-index: 20; }
@@ -112,11 +113,18 @@
   .shell { min-width: 0; }
   .content { min-width: 0; }
   .wide .content { max-width: none; padding: 14px; }
-  @media (max-width: 1350px) {
-    nav { flex-wrap: nowrap; overflow-x: auto; padding: 4px 10px; scrollbar-width: thin; }
-    nav > :global(*) { flex-shrink: 0; white-space: nowrap; }
-    nav .spacer { display: none; }
-    .logo { margin-right: 8px; }
+  .links, .user { display: contents; }
+  .menu { display: none; }
+  @media (max-width: 1279px) {
+    nav { padding: 6px 10px; max-height: 100dvh; overflow-y: auto; }
+    .spacer { order: 1; }
+    nav a.bell { order: 2; justify-content: center; }
+    .menu { display: inline-flex; order: 3; }
+    .links, .user { display: none; width: 100%; }
+    .open .links { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 4px; order: 4; padding-top: 8px; }
+    .open .links a { padding: 10px 12px; }
+    .open .user { display: flex; align-items: center; gap: 8px; order: 5; border-top: 1px solid var(--border); margin-top: 4px; padding-top: 8px; }
+    .user > span:first-child { flex: 1; }
   }
   @media (max-width: 640px) { .content { padding: 16px 10px 40px; } .wide .content { padding: 10px; } }
 </style>

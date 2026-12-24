@@ -1017,12 +1017,17 @@ pub fn format_date(iso: &str, fmt: Option<&str>) -> String {
         .replace("DD", &d.format("%d").to_string())
 }
 
+/// The formatted date for date fields and for fields autofilled with the signing date.
+pub fn date_text(f: &Field, value: &str) -> Option<String> {
+    (f.kind == FieldKind::Date || f.autofill.as_deref() == Some("today")).then(|| format_date(value, f.format.as_deref()))
+}
+
 pub fn display_value(f: &Field, v: &FieldValue) -> Option<DrawValue> {
     match f.kind {
         FieldKind::Signature => v.image.clone().map(DrawValue::Image),
         FieldKind::Date => Some(DrawValue::Text(format_date(&v.value, f.format.as_deref()))),
         _ if v.value.is_empty() => None,
-        _ => Some(DrawValue::Text(v.value.clone())),
+        _ => Some(DrawValue::Text(date_text(f, &v.value).unwrap_or_else(|| v.value.clone()))),
     }
 }
 
@@ -1078,18 +1083,18 @@ pub async fn render_submission_for(state: &AppState, sub: &Submission, t: &Templ
         }
         lines.push(AuditLine::Kv("Status".into(), sub.status.clone()));
         if let Some(c) = &sub.completed_at {
-            lines.push(AuditLine::Kv("Completed".into(), c.clone()));
+            lines.push(AuditLine::Kv("Completed".into(), display_ts(c)));
         }
         let v = validity(&t, sub);
         if let Some(u) = &v.valid_until {
-            lines.push(AuditLine::Kv("Valid until".into(), u.clone()));
+            lines.push(AuditLine::Kv("Valid until".into(), display_ts(u)));
         }
         lines.push(AuditLine::Kv("Original SHA-256".into(), t.pdf_sha256.clone()));
         if let Some(src) = &sub.source {
             lines.push(AuditLine::Kv("Imported from".into(), src.clone()));
         }
         for (i, r) in rounds.iter().enumerate() {
-            lines.push(AuditLine::Heading(format!("Round {} - {}", i + 1, r.created_at)));
+            lines.push(AuditLine::Heading(format!("Round {} - {}", i + 1, display_ts(&r.created_at))));
             let secs: Vec<u32> = serde_json::from_str(&r.sections).unwrap_or_default();
             let names: Vec<String> = secs
                 .iter()
@@ -1112,7 +1117,7 @@ pub async fn render_submission_for(state: &AppState, sub: &Submission, t: &Templ
             lines.push(AuditLine::Kv("Fields".into(), filled.join(", ")));
         }
         lines.push(AuditLine::Spacer);
-        lines.push(AuditLine::Text(format!("Generated {} by pdfsign.", now())));
+        lines.push(AuditLine::Text(format!("Generated {} by pdfsign.", display_ts(&now()))));
         Some(lines)
     } else {
         None

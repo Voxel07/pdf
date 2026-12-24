@@ -1,5 +1,5 @@
 /** Native modality traps focus, supports Escape, and returns focus to the opener. */
-export function modal(dialog: HTMLDialogElement, onclose: () => void) {
+export const modal = (onclose: () => void) => (dialog: HTMLDialogElement) => {
   const opener = document.activeElement instanceof HTMLElement ? document.activeElement : null;
   const cancel = (event: Event) => { event.preventDefault(); onclose(); };
   const backdrop = (event: MouseEvent) => {
@@ -10,10 +10,10 @@ export function modal(dialog: HTMLDialogElement, onclose: () => void) {
   dialog.addEventListener('cancel', cancel);
   dialog.addEventListener('click', backdrop);
   dialog.showModal();
-  return { destroy() {
+  return () => {
     dialog.removeEventListener('cancel', cancel);
     dialog.removeEventListener('click', backdrop);
     dialog.close();
     if (opener?.isConnected) opener.focus({ preventScroll: true });
-  } };
-}
+  };
+};

@@ -106,7 +106,7 @@
   {#if isAdmin() && !showDir}<div class="small muted" style="margin-top:6px">Server folder: <code>{session.exportDir}</code></div>{/if}
   {#if job && (busy || status)}
     <div class="progress" style="margin-top:12px" role="progressbar" aria-label="Export progress" aria-valuemin="0" aria-valuemax="100" aria-valuenow={Math.round(fraction * 100)}>
-      <div class="bar" class:indeterminate={job.phase === 'packing' || downloading} style:width="{(fraction * 100).toFixed(1)}%"></div>
+      <div class={['bar', { indeterminate: job.phase === 'packing' || downloading }]} style:width="{(fraction * 100).toFixed(1)}%"></div>
     </div>
     <div class="small muted" style="margin-top:4px">{status}{job.template_name ? ` · ${job.template_name}` : ''}</div>
   {/if}

@@ -1,11 +1,11 @@
-FROM oven/bun:1.4.5 AS build
+FROM oven/bun:1.5.0 AS build
 WORKDIR /app
 COPY package.json bun.lock ./
 RUN bun install --frozen-lockfile
 COPY . .
 RUN bun run build
 
-FROM oven/bun:1.4.5-slim AS runtime
+FROM oven/bun:1.5.0-slim AS runtime
 # Apply Debian security updates published after the base image. CI rebuilds this stage uncached.
 RUN apt-get update \
  && DEBIAN_FRONTEND=noninteractive apt-get upgrade -y --no-install-recommends \

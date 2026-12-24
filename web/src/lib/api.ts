@@ -1,3 +1,8 @@
+import { formatDate, formatDateTime } from './datetime';
+import { relogin, waitForLogin } from './relogin.svelte';
+import { hasUnsavedWork } from './router.svelte';
+import { session } from './session.svelte';
+
 export class ApiError extends Error {
   constructor(public status: number, public code: string, message: string) {
     super(message);
@@ -38,12 +43,24 @@ function toLogin(): never {
   throw new ApiError(401, 'unauthorized', 'Redirecting to login…');
 }
 
+/** The session ended. Reading a page goes through the login and comes back. When something
+ * would be lost, this waits for a login in another tab, and the caller then tries again. */
+async function sessionEnded(method: string): Promise<void> {
+  if (!session.user || (method === 'GET' && !relogin.open && !hasUnsavedWork())) toLogin();
+  try {
+    await waitForLogin();
+  } catch {
+    throw new ApiError(401, 'unauthorized', 'You are signed out, so this was not saved. Try again to sign in.');
+  }
+}
+
 async function adminReq<T>(method: string, path: string, body?: unknown, headers?: Record<string, string>): Promise<T> {
   try {
     return await request<T>(method, `/api/admin${path}`, body, headers);
   } catch (e) {
-    if (e instanceof ApiError && e.status === 401) toLogin();
-    throw e;
+    if (!(e instanceof ApiError && e.status === 401)) throw e;
+    await sessionEnded(method);
+    return adminReq<T>(method, path, body, headers);
   }
 }
 
@@ -83,7 +100,10 @@ export async function adminDownload(path: string, fallbackName: string): Promise
 /** Fetches an admin file as a blob together with the file name the server suggests. */
 export async function adminFetch(path: string, fallbackName: string): Promise<{ blob: Blob; filename: string }> {
   const res = await fetch(`/api/admin${path}`);
-  if (res.status === 401) toLogin();
+  if (res.status === 401) {
+    await sessionEnded('GET');
+    return adminFetch(path, fallbackName);
+  }
   if (!res.ok) return handle(res);
   const m = /filename="([^"]+)"/.exec(res.headers.get('content-disposition') ?? '');
   return { blob: await res.blob(), filename: m?.[1] ?? fallbackName };
@@ -175,9 +195,9 @@ export function fmtDate(s?: string | null) {
   if (!s) return '—';
   // Date-only values describe a local calendar day, rather than midnight in UTC.
   const day = /^(\d{4})-(\d{2})-(\d{2})$/.exec(s);
-  return (day ? new Date(+day[1], +day[2] - 1, +day[3]) : new Date(s)).toLocaleDateString();
+  return formatDate(day ? new Date(+day[1], +day[2] - 1, +day[3]) : new Date(s));
 }
-export const fmtDateTime = (s?: string | null) => (s ? new Date(s).toLocaleString() : '—');
+export const fmtDateTime = (s?: string | null) => (s ? formatDateTime(new Date(s)) : '—');
 
 export function randomId(len = 10) {
   const a = 'abcdefghijkmnopqrstuvwxyz23456789';

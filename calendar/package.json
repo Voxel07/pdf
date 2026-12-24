@@ -2,7 +2,7 @@
   "name": "diy-calendar",
   "private": true,
   "type": "module",
-  "packageManager": "bun@1.4.5",
+  "packageManager": "bun@1.5.0",
   "scripts": {
     "dev": "vite",
     "dev:api": "bun --watch server/index.ts",
@@ -11,15 +11,15 @@
     "check": "svelte-check --tsconfig ./tsconfig.json && tsc -p tsconfig.server.json"
   },
   "dependencies": {
-    "ical-generator": "11.1.4"
+    "ical-generator": "11.1.5"
   },
   "devDependencies": {
     "@sveltejs/vite-plugin-svelte": "7.3.3",
     "@tsconfig/svelte": "5.0.9",
-    "@types/bun": "1.4.5",
-    "svelte": "5.60.2",
-    "svelte-check": "4.7.9",
+    "@types/bun": "1.5.0",
+    "svelte": "5.63.0",
+    "svelte-check": "4.8.1",
     "typescript": "6.0.3",
-    "vite": "8.4.2"
+    "vite": "8.4.5"
   }
 }

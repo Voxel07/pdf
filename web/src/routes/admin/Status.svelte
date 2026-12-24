@@ -39,7 +39,7 @@
   <section class="card">
     <div class="row">
       <h2 class="grow" style="margin:0">Calendar API</h2>
-      <span class="badge" class:revoked={data.calendar.status === 'unavailable'}>{labels[data.calendar.status]}</span>
+      <span class={['badge', { revoked: data.calendar.status === 'unavailable' }]}>{labels[data.calendar.status]}</span>
     </div>
     {#if data.calendar.detail}<p>{data.calendar.detail}</p>{/if}
     <p class="small muted">Last checked {fmtDateTime(data.calendar.checked_at)}</p>

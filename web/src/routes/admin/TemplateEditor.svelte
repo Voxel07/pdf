@@ -1,8 +1,8 @@
 <script lang="ts">
-  import { tick } from 'svelte';
+  import { onDestroy, tick } from 'svelte';
   import { admin, adminFetch, ApiError, randomId, type Field, type FieldKind, type Section, type Template } from '../../lib/api';
   import { openPdf, type PdfDoc } from '../../lib/pdf';
-  import { navigate } from '../../lib/router.svelte';
+  import { guardLeaving, navigate } from '../../lib/router.svelte';
   import { isAdmin } from '../../lib/session.svelte';
   import PdfViewer from '../../lib/PdfViewer.svelte';
   import GeneralLinks from './GeneralLinks.svelte';
@@ -16,6 +16,7 @@
   let tool = $state<FieldKind>('text');
   let currentSection = $state(0);
   let dirty = $state(false);
+  onDestroy(guardLeaving(() => (dirty ? 'This template has unsaved changes. Leave without saving them?' : null)));
   let saving = $state(false);
   let msg = $state('');
   let error = $state('');
@@ -263,7 +264,7 @@
   }
 
   async function save() {
-    if (!t) return;
+    if (!t || saving) return;
     saving = true;
     error = '';
     try {
@@ -307,6 +308,7 @@
     if (name === null) return;
     try {
       const c = await admin.duplicateTemplate(id, name);
+      dirty = false; // already confirmed above
       navigate(`/admin/templates/${c.id}`);
     } catch (e) {
       error = e instanceof Error ? e.message : String(e);
@@ -371,7 +373,7 @@
     <b class="title">{t.name}</b>
     <span class="muted small">Draw:</span>
     {#each KINDS as k}
-      <button class="small" class:on={tool === k.kind} onclick={() => (tool = k.kind)} title="Drag on the page to add a {k.label} field">{k.icon} {k.label}</button>
+      <button class={['small', { on: tool === k.kind }]} onclick={() => (tool = k.kind)} title="Drag on the page to add a {k.label} field">{k.icon} {k.label}</button>
     {/each}
     <span class="muted small">into</span>
     <select bind:value={currentSection} style="width:auto">
@@ -412,9 +414,7 @@
             >
               {#each t!.fields.filter((f) => f.page === page.index) as f (f.id)}
                 <div
-                  class="efield"
-                  class:selected={selected === f.id}
-                  class:locked={fieldLocked(f)}
+                  class={['efield', { selected: selected === f.id, locked: fieldLocked(f) }]}
                   role="button"
                   tabindex="-1"
                   style="left:{f.x * 100}%;top:{f.y * 100}%;width:{f.w * 100}%;height:{f.h * 100}%;--c:{sectionColor(f.section)}"
@@ -552,11 +552,11 @@
       <div class="card">
         <h3>Fields ({t.fields.length})</h3>
         {#each t.sections as s (s.id)}
-          {@const fs = t.fields.filter((f) => f.section === s.id)}
+          {const fs = $derived(t.fields.filter((f) => f.section === s.id))}
           {#if fs.length}
             <div class="small muted" style="margin-top:6px">{s.name}</div>
             {#each fs as f (f.id)}
-              <button class="flist" class:on={selected === f.id} onclick={() => { selected = f.id; document.querySelector(`[data-page="${f.page}"]`)?.scrollIntoView({ behavior: 'smooth', block: 'start' }); }}>
+              <button class={['flist', { on: selected === f.id }]} onclick={() => { selected = f.id; document.querySelector(`[data-page="${f.page}"]`)?.scrollIntoView({ behavior: 'smooth', block: 'start' }); }}>
                 {kindInfo(f.type).icon} {f.name} <span class="muted small">p.{f.page + 1}</span>
               </button>
             {/each}

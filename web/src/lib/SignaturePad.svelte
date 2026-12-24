@@ -152,7 +152,7 @@
   }
 </script>
 
-<dialog class="modal" use:modal={oncancel} aria-label={title}>
+<dialog class="modal" {@attach modal(() => oncancel())} aria-label={title}>
     <div class="row">
       <h3 class="grow" style="margin:0">{title}</h3>
       <button class="ghost small" onclick={oncancel} aria-label="Close">✕</button>

@@ -43,7 +43,7 @@
 
 </script>
 
-<dialog class="modal preview" use:modal={onclose} aria-label={title}>
+<dialog class="modal preview" {@attach modal(() => onclose())} aria-label={title}>
     <div class="row head">
       <h3 class="grow" style="margin:0">{title}</h3>
       {#if file}<span class="small muted file-info">{doc ? `${doc.numPages} page${doc.numPages === 1 ? '' : 's'} · ` : ''}{(file.blob.size / 1024).toFixed(0)} KB</span>{/if}

@@ -433,6 +433,7 @@ async fn submission(_u: Staff, State(st): State<AppState>, Path(id): Path<String
                 "type": f.map(|f| f.kind),
                 "section": f.map(|f| f.section),
                 "value": fv.value,
+                "display": f.and_then(|f| date_text(f, &fv.value)),
                 "image": fv.image.as_ref().map(|i| format!("data:image/png;base64,{}", b64.encode(i))),
                 "round_id": fv.round_id,
             })

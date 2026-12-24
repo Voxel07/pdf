@@ -1,6 +1,7 @@
 <script lang="ts">
   import { modal } from '../../lib/modal';
   import { admin, copy, downloadBlob, fmtDate } from '../../lib/api';
+  import DateInput from '../../lib/DateInput.svelte';
 
   let { templateId, templateName }: { templateId: string; templateName: string } = $props();
 
@@ -77,17 +78,17 @@
 
 <div class="card">
   <h3>General links & QR codes</h3>
-  <p class="small muted">One link for everyone, for example printed at the entrance. People enter their name and sign on the spot, or see that they already have a valid signature. The zip code is only asked for when several people share a name, or for first-time signers.</p>
+  <p class="small muted">One link for everyone, for example printed at the entrance. People enter their name and zip code and sign on the spot, or see that they already have a valid signature. The zip code must match the one on file. People who are not registered yet are added.</p>
   <form onsubmit={create}>
     <div class="grid2">
       <input placeholder="Label (e.g. Summer camp 2026)" bind:value={label} />
-      <input type="date" bind:value={expires} title="Expires (optional)" />
+      <DateInput label="Expires (optional)" bind:value={expires} />
     </div>
     <button class="small primary" type="submit" style="margin-top:8px">+ Create link</button>
   </form>
   {#if error}<div class="error">{error}</div>{/if}
   {#each links as l (l.id)}
-    <div class="link" class:off={!l.active}>
+    <div class={['link', { off: !l.active }]}>
       <div class="row">
         <b class="grow">{l.label || 'Untitled link'}</b>
         <span class="badge {l.active ? 'completed' : 'revoked'}">{l.active ? 'active' : 'off'}</span>
@@ -104,7 +105,7 @@
 </div>
 
 {#if qrFor}
-  <dialog class="modal" use:modal={() => (qrFor = null)} aria-label="QR code" style="width:min(460px,100%);text-align:center">
+  <dialog class="modal" {@attach modal(() => (qrFor = null))} aria-label="QR code" style="width:min(460px,100%);text-align:center">
       <div class="row"><h3 class="grow" style="margin:0;text-align:left">{qrFor.label || templateName}</h3><button class="ghost small" onclick={() => (qrFor = null)}>✕</button></div>
       <img src={qrUrl(qrFor)} alt="QR code" style="width:300px;max-width:100%;height:auto;margin:12px auto;display:block" />
       <input readonly value={qrFor.url} />

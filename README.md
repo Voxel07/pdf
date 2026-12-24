@@ -79,7 +79,7 @@ docker compose --profile calendar up -d --no-build calendar
    OIDC_CLIENT_SECRET=...
    ```
 
-Use the exact HTTPS `issuer` in authentik's discovery document, including the trailing slash if present. Discovery endpoints must share that origin. pdfsign verifies the ID token signature with authentik's published signing key or the client secret for HS256. Sessions last 15 minutes and roles are checked again on login. For immediate offboarding, remove the user's authentik group access and select **Revoke sessions** under **API & export → Users**.
+Use the exact HTTPS `issuer` in authentik's discovery document, including the trailing slash if present. Discovery endpoints must share that origin. pdfsign verifies the ID token signature with authentik's published signing key or the client secret for HS256. Sessions last 15 minutes and roles are checked again on login. If a session ends while someone is saving, pdfsign asks them to sign in again in a second tab and then finishes saving. For immediate offboarding, remove the user's authentik group access and select **Revoke sessions** under **API & export → Users**.
 
 ### 2. Discord bot
 
@@ -257,7 +257,7 @@ GET  /api/v1/submissions/{id}/pdf
 | `MAX_NAME_ATTEMPTS` | `10` | Wrong names before a link is locked. Staff can unlock it or issue a new link |
 | `NO_AUDIT_PAGE` | unset | Set to `true` to leave out the audit page |
 | `BACKUP_DIR` | `/backups` | Default backup folder inside the container (compose mounts `BACKUP_HOST_DIR` there) |
-| `TZ` | `UTC` | Timezone for backup schedules |
+| `TZ` | `UTC` | Timezone for backup schedules and dates in Discord messages |
 | `TRUSTED_PROXIES` | empty | Comma-separated peer addresses or narrow CIDRs trusted to supply `X-Forwarded-For` for rate limits and audit IPs |
 | `DOCUSEAL_TRUSTED_ORIGINS` | empty | Comma-separated exact origins allowed for private or plain HTTP DocuSeal and storage endpoints |
 

@@ -1,6 +1,8 @@
 <script lang="ts">
   import { onDestroy, tick } from 'svelte';
   import { request, ApiError, downloadBlob, type Field, type Section, fmtDate, fmtDateTime } from '../lib/api';
+  import DateInput from '../lib/DateInput.svelte';
+  import { textToIso, isoToText } from '../lib/datetime';
   import { openPdf, type PdfDoc } from '../lib/pdf';
   import PdfPreview from '../lib/PdfPreview.svelte';
   import PdfViewer from '../lib/PdfViewer.svelte';
@@ -152,7 +154,7 @@
 
   function autofillPreview(f: Field) {
     if (f.autofill === 'person_name') return form?.person_name ?? '';
-    if (f.autofill === 'today') return fmtDate(localToday());
+    if (f.autofill === 'today') return displayDate(localToday(), f.format);
     if (f.autofill === 'discord_id') return 'Discord ID';
     return '';
   }
@@ -189,9 +191,23 @@
   const requiredFields = $derived((form?.template.fields ?? []).filter((f) => isEditable(f) && f.required));
   const requiredComplete = $derived(requiredFields.filter((f) => !!input[f.id]?.trim()).length);
 
+  const jumpLabel = $derived(!requiredFields.length ? 'Go to the form'
+    : requiredComplete === requiredFields.length ? 'Review & submit'
+    : requiredComplete ? 'Next required field' : 'Fill in & sign');
+
+  // the bottom bar would only repeat the submit button once that is on screen
+  let submitVisible = $state(false);
+  $effect(() => {
+    if (!submitCard) return;
+    const seen = new IntersectionObserver(([entry]) => (submitVisible = entry.isIntersecting));
+    seen.observe(submitCard);
+    return () => { seen.disconnect(); submitVisible = false; };
+  });
+
   function jumpToForm() {
     const missing = missingRequired()[0];
     if (missing) focusField(missing);
+    else if (!requiredFields.length) formPanel?.querySelector('.sec-card')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
     else {
       const target = activeCount ? submitCard : formPanel;
       target?.scrollIntoView({ behavior: 'smooth', block: 'start' });
@@ -208,6 +224,12 @@
     if (missing.length) {
       submitError = `Please fill in: ${missing.map((f) => f.name).join(', ')}`;
       focusField(missing[0]);
+      return;
+    }
+    const badDate = form.template.fields.find((f) => f.type === 'date' && isEditable(f) && input[f.id]?.trim() && !textToIso(isoToText(input[f.id])));
+    if (badDate) {
+      submitError = `Please enter a valid date as dd.mm.yyyy: ${badDate.name}`;
+      focusField(badDate);
       return;
     }
     const values: Record<string, string> = {};
@@ -317,15 +339,11 @@
         <PdfViewer {doc}>
           {#snippet overlay(page)}
             {#each form!.template.fields.filter((f) => f.page === page.index) as f (f.id)}
-              {@const stored = form!.values[f.id]}
-              {@const fs = ((f.font_size ?? 10) / page.widthPt) * 100}
+              {const stored = $derived(form!.values[f.id])}
+              {const fs = $derived(((f.font_size ?? 10) / page.widthPt) * 100)}
               <button
                 type="button"
-                class="box"
-                class:filled={!!stored}
-                class:editable={isEditable(f)}
-                class:openable={!stored && canFill(f) && !isEditable(f)}
-                class:required={f.required}
+                class={['box', { filled: !!stored, editable: isEditable(f), openable: !stored && canFill(f) && !isEditable(f), required: f.required }]}
                 tabindex={canFill(f) ? 0 : -1}
                 style={boxStyle(f)}
                 style:font-size="{fs}cqw"
@@ -385,7 +403,7 @@
           <div class="card"><p class="error">This document has expired. Please request a new link.</p></div>
         {:else if openSections.length}
           {#each [...openRequired, ...visibleOptional] as s (s.id)}
-            <div class="card sec-card" class:inactive={!active[s.id]}>
+            <div class={['card sec-card', { inactive: !active[s.id] }]}>
               <div class="row">
                 <h3 class="grow" style="margin:0">{s.name}</h3>
                 {#if s.required}
@@ -403,12 +421,12 @@
                         <div class="auto-val">{autofillPreview(f)} <span class="muted small">(filled automatically)</span></div>
                       {:else if f.type === 'signature'}
                         {#if input[f.id]}
-                          <div class="sig-preview"><img src={input[f.id]} alt="signature" /><button class="small" id="in-{f.id}" onclick={() => (padFor = f)}>Redo</button><button class="small ghost" onclick={() => delete input[f.id]}>Remove</button></div>
+                          <div class="sig-preview"><img class="signature" src={input[f.id]} alt="signature" /><button class="small" id="in-{f.id}" onclick={() => (padFor = f)}>Redo</button><button class="small ghost" onclick={() => delete input[f.id]}>Remove</button></div>
                         {:else}
                           <button id="in-{f.id}" class="sign-btn" onclick={() => (padFor = f)}>✍ Click to sign</button>
                         {/if}
                       {:else if f.type === 'date'}
-                        <div class="row"><input id="in-{f.id}" class="grow" type="date" bind:value={input[f.id]} style="flex:1;width:auto" /><button class="small" onclick={() => (input[f.id] = localToday())}>Today</button></div>
+                        <div class="row"><DateInput id="in-{f.id}" bind:value={input[f.id]} /><button class="small" onclick={() => (input[f.id] = localToday())}>Today</button></div>
                       {:else if f.type === 'number'}
                         <input id="in-{f.id}" type="number" step="any" min={f.min} max={f.max} placeholder={f.placeholder} value={input[f.id] ?? ''} oninput={(e) => (input[f.id] = e.currentTarget.value)} />
                       {:else if f.type === 'select'}
@@ -442,9 +460,9 @@
     </div>
     {#if error}<div class="error" role="alert">{error}</div>{/if}
     {#if openSections.length && !justSubmitted}
-      <div class="mobile-action">
-        <span class="small muted" aria-live="polite">{requiredComplete} of {requiredFields.length} required fields complete</span>
-        <button class="primary" onclick={jumpToForm}>Fill in &amp; sign ↓</button>
+      <div class={['mobile-action', { away: submitVisible }]}>
+        {#if requiredFields.length}<span class="small muted" aria-live="polite">{requiredComplete} of {requiredFields.length} required fields complete</span>{/if}
+        <button class="primary" onclick={jumpToForm}>{jumpLabel} ↓</button>
       </div>
     {:else}
       <div class="mobile-action">
@@ -485,6 +503,7 @@
   @media (max-width: 900px) {
     .sign-page { padding-bottom: calc(108px + env(safe-area-inset-bottom)); }
     .mobile-action { position: fixed; bottom: 0; left: 0; right: 0; z-index: 30; display: flex; flex-direction: column; gap: 6px; padding: 10px 16px calc(10px + env(safe-area-inset-bottom)); background: var(--panel); border-top: 1px solid var(--border); box-shadow: var(--shadow); }
+    .mobile-action.away { display: none; }
     .layout { grid-template-columns: 1fr; padding: 10px; }
     aside { position: static; max-height: none; }
   }

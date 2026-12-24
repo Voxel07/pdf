@@ -82,7 +82,7 @@
         <thead><tr><th>Name</th><th>Created by</th><th>Created</th><th>Last used</th><th></th></tr></thead>
         <tbody>
           {#each keys as k (k.id)}
-            <tr><td>{k.name}</td><td>{k.created_by ?? '—'}</td><td>{fmtDateTime(k.created_at)}</td><td>{fmtDateTime(k.last_used_at)}</td>
+            <tr><td>{k.name}</td><td data-label="Created by">{k.created_by ?? '—'}</td><td data-label="Created">{fmtDateTime(k.created_at)}</td><td data-label="Last used">{fmtDateTime(k.last_used_at)}</td>
               <td style="text-align:right"><button class="small danger" onclick={async () => { if (confirm('Revoke this token?')) { await admin.del(`/api-keys/${k.id}`); load(); } }}>Revoke</button></td></tr>
           {:else}
             <tr><td colspan="5" class="muted">No tokens yet.</td></tr>
@@ -108,7 +108,7 @@
         <thead><tr><th>User</th><th>E-mail</th><th>Role</th><th>Last login</th><th>Sessions</th></tr></thead>
         <tbody>
           {#each users as u (u.id)}
-            <tr><td><b>{u.name}</b> <span class="muted small">{u.username}</span></td><td>{u.email ?? '—'}</td><td><span class="badge accent">{u.role}</span></td><td>{fmtDateTime(u.last_login_at)}</td>
+            <tr><td><b>{u.name}</b> <span class="muted small">{u.username}</span></td><td data-label="E-mail">{u.email ?? '—'}</td><td data-label="Role"><span class="badge accent">{u.role}</span></td><td data-label="Last login">{fmtDateTime(u.last_login_at)}</td>
               <td><button class="small danger" disabled={!!revokingUser} onclick={() => revokeSessions(u.id)}>{revokingUser === u.id ? 'Revoking…' : 'Revoke sessions'}</button></td></tr>
           {/each}
         </tbody>

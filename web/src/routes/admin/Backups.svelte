@@ -1,4 +1,5 @@
 <script lang="ts">
+  import TimeInput from '../../lib/TimeInput.svelte';
   import { admin, adminDownload, fmtDateTime } from '../../lib/api';
 
   interface Config { enabled: boolean; dir: string; start_time: string; interval_hours: number; keep: number }
@@ -82,7 +83,7 @@
       </div>
     </div>
     <div class="grid3">
-      <div class="field"><label for="st">First run at ({data.timezone})</label><input id="st" type="time" bind:value={cfg.start_time} required /></div>
+      <div class="field"><label for="st">First run at ({data.timezone})</label><TimeInput id="st" bind:value={cfg.start_time} required /></div>
       <div class="field">
         <label for="ev">Repeat every</label>
         <div class="row" style="flex-wrap:nowrap">
@@ -125,7 +126,7 @@
         <tbody>
           {#each data.files as f (f.name)}
             <tr>
-              <td><code>{f.name}</code></td><td>{size(f.size)}</td><td>{fmtDateTime(f.modified)}</td>
+              <td><code>{f.name}</code></td><td data-label="Size">{size(f.size)}</td><td data-label="Created">{fmtDateTime(f.modified)}</td>
               <td style="text-align:right">
                 <button class="small" onclick={() => adminDownload(`/backup/files/${encodeURIComponent(f.name)}`, f.name)}>Download</button>
                 <button class="small ghost" onclick={() => remove(f.name)}>🗑</button>

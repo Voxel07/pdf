@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- pdfsign, DIY Calendar, the signature certificate page, and Discord messages show dates as `dd.mm.yyyy` and times in 24-hour format, whatever the browser's or Discord client's language. Date and time inputs use the same format. The bot uses `TZ` for the dates in its messages.
+- **Documents** has a **New document** button that picks a person and a template and opens the document with its signing link. Before, this was only possible under **People → Manage**.
+- On small screens the admin navigation is a **Menu** button, table rows become blocks so their buttons are no longer off-screen (Documents leaves out the *Updated* date there), and the forms above the People list start closed.
+- On phones the bar at the bottom of the signing page names the next step and disappears once the submit button is on screen.
+- The help text for general links says that the zip code is always asked for.
+- Updated Bun to 1.5.0, Svelte to 5.63, Vite to 8.4.5, TypeScript to 7.1.2 in the bot, tokio to 1.55, zip to 9.10, and locked transitive dependencies.
+
+### Fixed
+
+- Signatures are readable in the dark theme, on the document page and in the signing form.
+- Leaving the template editor with unsaved changes asks first, including with the browser's back button.
+- When the 15-minute admin session ends while saving, a dialog offers to sign in again in a new tab and the save then continues. Before, the login page replaced the page and the changes were lost.
+
 ## [0.0.9] - 2026-12-14
 
 ### Changed

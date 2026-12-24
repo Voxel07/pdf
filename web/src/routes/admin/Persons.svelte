@@ -30,6 +30,8 @@
   let mergeInto = $state('');
   let linkTemplate = $state('');
   let createdLink = $state('');
+  // on phones the two forms start closed so the list is on the first screen
+  const formsOpen = window.matchMedia('(min-width: 641px)').matches;
 
   admin.get('/templates').then((t) => (templates = t));
   admin.get<PersonGroup[]>('/groups').then((result) => (groups = result)).catch((e) => (error = e.message));
@@ -113,13 +115,14 @@
   }
 </script>
 
-<div class="row"><h1 class="grow">People</h1><a class="btn" href="/admin/persons/groups">Groups &amp; requirements</a></div>
+<div class="row page-head"><h1 class="grow">People</h1><a class="btn" href="/admin/persons/groups">Groups &amp; requirements</a></div>
 {#if error}<div class="error">{error}</div>{/if}
 {#if info}<div class="success">{info}</div>{/if}
 
 <div class="grid2">
-  <form class="card" onsubmit={create} style="margin:0">
-    <h3>Add person</h3>
+  <details class="card" open={formsOpen}>
+    <summary>Add person</summary>
+    <form onsubmit={create}>
     <div class="field"><input placeholder="Full name" bind:value={newName} required /></div>
     <div class="grid2">
       <input placeholder="Discord id (optional)" bind:value={newDiscord} />
@@ -127,16 +130,19 @@
     </div>
     <input placeholder="E-mail (optional)" bind:value={newEmail} style="margin-top:10px" /> 
     <button class="primary" type="submit" style="margin-top:10px">Create</button>
-  </form>
-  <form class="card" onsubmit={link} style="margin:0">
-    <h3>Lost Discord account?</h3>
+    </form>
+  </details>
+  <details class="card" open={formsOpen}>
+    <summary>Lost Discord account?</summary>
+    <form onsubmit={link}>
     <p class="small muted">Link a new Discord account to the person of an old one. If the new account already registered itself, both are merged — no documents are lost.</p>
     <div class="grid2">
       <input placeholder="Old Discord id" bind:value={oldId} required />
       <input placeholder="New Discord id" bind:value={newId} required />
     </div>
     <button type="submit" style="margin-top:10px">Link accounts</button>
-  </form>
+    </form>
+  </details>
 </div>
 
 <div class="card" style="margin-top:16px">
@@ -147,9 +153,9 @@
   <div class="table-scroll" role="region" aria-label="People table" tabindex="0">
     <table style="margin-top:10px">
       <thead><tr>
-        <th aria-sort={sortKey === 'name' ? (sortDir === 1 ? 'ascending' : 'descending') : 'none'}><button class="sort" class:on={sortKey === 'name'} onclick={() => sortBy('name')}>Name{arrow('name')}</button></th>
-        <th aria-sort={sortKey === 'discord' ? (sortDir === 1 ? 'ascending' : 'descending') : 'none'}><button class="sort" class:on={sortKey === 'discord'} onclick={() => sortBy('discord')}>Discord{arrow('discord')}</button></th>
-        <th aria-sort={sortKey === 'documents' ? (sortDir === 1 ? 'ascending' : 'descending') : 'none'}><button class="sort" class:on={sortKey === 'documents'} onclick={() => sortBy('documents')}>Documents{arrow('documents')}</button></th>
+        <th aria-sort={sortKey === 'name' ? (sortDir === 1 ? 'ascending' : 'descending') : 'none'}><button class={['sort', { on: sortKey === 'name' }]} onclick={() => sortBy('name')}>Name{arrow('name')}</button></th>
+        <th aria-sort={sortKey === 'discord' ? (sortDir === 1 ? 'ascending' : 'descending') : 'none'}><button class={['sort', { on: sortKey === 'discord' }]} onclick={() => sortBy('discord')}>Discord{arrow('discord')}</button></th>
+        <th aria-sort={sortKey === 'documents' ? (sortDir === 1 ? 'ascending' : 'descending') : 'none'}><button class={['sort', { on: sortKey === 'documents' }]} onclick={() => sortBy('documents')}>Documents{arrow('documents')}</button></th>
         <th></th>
       </tr></thead>
       <tbody>
@@ -159,8 +165,8 @@
               {#each p.groups as group}<span class="badge">{group.name}</span>{/each}
               {#if isDup(p)}<span class="badge pending" title="Several people share this name - their zip code tells them apart on general links">same name{p.zip ? '' : ' · no zip!'}</span>{/if}
               <div class="small muted">{[p.zip, p.email].filter(Boolean).join(' · ')}</div></td>
-            <td>{#each p.discord_accounts as d}<div><code>{d.discord_id}</code> <span class="small muted">{d.username ?? ''}</span></div>{:else}<span class="muted">—</span>{/each}</td>
-            <td><a href="/admin/submissions?person_id={p.id}&person_name={encodeURIComponent(p.name)}" aria-label="View {p.submission_count} documents for {p.name}">{p.submission_count}</a></td>
+            <td data-label="Discord">{#each p.discord_accounts as d}<div><code>{d.discord_id}</code> <span class="small muted">{d.username ?? ''}</span></div>{:else}<span class="muted">—</span>{/each}</td>
+            <td data-label="Documents"><a href="/admin/submissions?person_id={p.id}&person_name={encodeURIComponent(p.name)}" aria-label="View {p.submission_count} documents for {p.name}">{p.submission_count}</a></td>
             <td style="text-align:right"><button class="small" onclick={() => toggle(p)}>{openId === p.id ? 'Close' : 'Manage'}</button></td>
           </tr>
           {#if openId === p.id}
@@ -229,3 +235,10 @@
   {#if !list.length && !people.loading && !people.error}<p class="muted">No people found.</p>{/if}
   <ListPagination page={people.page} count={list.length} loading={people.loading} change={(p) => (people.page = p)} />
 </div>
+
+<style>
+  details.card { margin: 0; }
+  summary { cursor: pointer; font-weight: 600; }
+  details form { margin-top: 10px; }
+  @media (max-width: 640px) { details.card { padding: 6px 18px; } summary { display: list-item; align-content: center; } details[open] { padding-bottom: 18px; } }
+</style>

@@ -1,5 +1,6 @@
 <script lang="ts">
   import { admin, adminFetch, copy, fmtDate, type SubmissionSummary, type Template } from '../../lib/api';
+  import NewDocument from './NewDocument.svelte';
   import PdfPreview from '../../lib/PdfPreview.svelte';
   import ListPagination from '../../lib/ListPagination.svelte';
   import { pagedList, pageSize } from '../../lib/paged-list.svelte';
@@ -14,6 +15,7 @@
   let q = $state(route.query.get('q') ?? '');
   let retry = $state(0);
   let preview = $state<SubmissionSummary | null>(null);
+  let creating = $state(false);
 
   admin.get('/templates?archived=true').then((t) => (templates = t));
 
@@ -29,8 +31,9 @@
   });
 </script>
 
-<div class="row"><h1 class="grow">{personId && personName ? `Documents for ${personName}` : 'Documents'}</h1>
+<div class="row page-head"><h1 class="grow">{personId && personName ? `Documents for ${personName}` : 'Documents'}</h1>
   {#if personId}<a href="/admin/submissions">All documents</a>{/if}
+  <button class="primary" onclick={() => (creating = true)}>New document</button>
 </div>
 <div class="card">
   <div class="row">
@@ -62,11 +65,11 @@
           {#each list.items.slice((list.page - 1) * pageSize, list.page * pageSize) as s (s.id)}
             <tr>
               <td><a href="/admin/submissions?person_id={s.person_id}&person_name={encodeURIComponent(s.person_name)}">{s.person_name}</a></td>
-              <td><a href="/admin/submissions/{s.id}">{s.template_name}</a></td>
-              <td><span class="badge {s.status}">{s.status}</span> {#if s.locked}<span class="badge locked">locked</span>{/if}</td>
-              <td>{fmtDate(s.completed_at)}</td>
-              <td>{s.valid_until ? fmtDate(s.valid_until) : s.status === 'completed' ? '∞' : '—'}</td>
-              <td class="muted">{fmtDate(s.updated_at)}</td>
+              <td data-label="Template"><a href="/admin/submissions/{s.id}">{s.template_name}</a></td>
+              <td data-label="Status"><span class="badge {s.status}">{s.status}</span> {#if s.locked}<span class="badge locked">locked</span>{/if}</td>
+              <td data-label="Signed">{fmtDate(s.completed_at)}</td>
+              <td data-label="Valid until">{s.valid_until ? fmtDate(s.valid_until) : s.status === 'completed' ? '∞' : '—'}</td>
+              <td class="muted wide-only">{fmtDate(s.updated_at)}</td>
               <td style="text-align:right;white-space:nowrap">
                 <button class="small" title="Preview the PDF" onclick={(e) => { e.stopPropagation(); preview = s; }}>Preview</button>
                 <button class="small" onclick={(e) => { e.stopPropagation(); copy(s.url); }}>Copy link</button>
@@ -80,7 +83,10 @@
   <ListPagination page={list.page} count={list.items.length} loading={list.loading} hasMore={list.hasMore} change={list.changePage} />
 </div>
 
+{#if creating}
+  <NewDocument person={personId && personName ? { id: personId, name: personName } : null} onclose={() => (creating = false)} />
+{/if}
 {#if preview}
-  {@const p = preview}
+  {const p = $derived(preview)}
   <PdfPreview title="{p.template_name} — {p.person_name}" load={() => adminFetch(`/submissions/${p.id}/pdf`, 'document.pdf')} onclose={() => (preview = null)} />
 {/if}

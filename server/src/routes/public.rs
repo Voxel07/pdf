@@ -178,8 +178,7 @@ async fn build_form(st: &AppState, sub: &Submission) -> AppResult<Value> {
                 .fields
                 .iter()
                 .find(|f| f.id == v.field_id)
-                .filter(|f| f.kind == FieldKind::Date)
-                .map(|f| format_date(&v.value, f.format.as_deref()));
+                .and_then(|f| date_text(f, &v.value));
             (v.field_id.clone(), json!({ "value": v.value, "display": display, "image": image, "round_id": v.round_id }))
         })
         .collect();
