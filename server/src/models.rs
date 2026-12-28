@@ -120,12 +120,33 @@ pub struct Template {
     pub updated_at: String,
 }
 
+/// DocuSeal's placeholder names for signer roles, in order. Imports store them as section names.
+const DOCUSEAL_PARTIES: [[&str; 10]; 2] = [
+    ["First Party", "Second Party", "Third Party", "Fourth Party", "Fifth Party",
+        "Sixth Party", "Seventh Party", "Eighth Party", "Ninth Party", "Tenth Party"],
+    ["Erste Partei", "Zweite Partei", "Dritte Partei", "Vierte Partei", "F\u{fc}nfte Partei",
+        "Sechste Partei", "Siebte Partei", "Achte Partei", "Neunte Partei", "Zehnte Partei"],
+];
+
+/// Replaces DocuSeal's placeholders with this app's own default names. Done when a template is
+/// loaded, so that templates imported earlier, including signed ones, lose them as well.
+fn drop_docuseal_parties(sections: &mut [Section]) {
+    let single = sections.len() == 1;
+    for s in sections {
+        let party = DOCUSEAL_PARTIES.iter().find_map(|names| names.iter().position(|n| *n == s.name.trim()));
+        if let Some(i) = party {
+            s.name = if single { "Main".into() } else { format!("Section {}", i + 1) };
+        }
+    }
+}
+
 impl From<TemplateRow> for Template {
     fn from(r: TemplateRow) -> Self {
         let mut sections: Vec<Section> = serde_json::from_str(&r.sections).unwrap_or_default();
         if sections.is_empty() {
             sections.push(Section { id: 0, name: "Main".into(), required: true });
         }
+        drop_docuseal_parties(&mut sections);
         Template {
             id: r.id,
             slug: r.slug,
@@ -208,4 +229,24 @@ pub struct PublicLink {
     pub uses: i64,
     pub created_by: Option<String>,
     pub created_at: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn renamed(names: &[&str]) -> Vec<String> {
+        let mut sections: Vec<Section> = names.iter().enumerate()
+            .map(|(i, n)| Section { id: i as u32, name: n.to_string(), required: true }).collect();
+        drop_docuseal_parties(&mut sections);
+        sections.into_iter().map(|s| s.name).collect()
+    }
+
+    #[test]
+    fn docuseal_placeholder_parties_become_default_section_names() {
+        assert_eq!(renamed(&["Erste Partei"]), ["Main"]);
+        assert_eq!(renamed(&["First Party", "Second Party"]), ["Section 1", "Section 2"]);
+        assert_eq!(renamed(&["Mitglied", "Zweite Partei"]), ["Mitglied", "Section 2"]);
+        assert_eq!(renamed(&["Third Party Liability"]), ["Third Party Liability"]);
+    }
 }

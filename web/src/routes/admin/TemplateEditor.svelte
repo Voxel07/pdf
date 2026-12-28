@@ -203,6 +203,23 @@
     touch();
   }
 
+  /** Changes a field's type and drops the settings that the new type does not have. */
+  function changeType(f: Field, type: FieldKind) {
+    if (fieldLocked(f) || f.type === type) return;
+    const from = kindInfo(f.type), to = kindInfo(type);
+    if (new RegExp(`^${from.label} \\d+$`).test(f.name)) f.name = uniqueName(`${to.label} 1`);
+    // a checkbox is a small square, every other type needs room to write
+    if (type === 'checkbox') f.w = Math.min(f.w, to.w);
+    else if (f.type === 'checkbox') f.w = Math.max(f.w, Math.min(to.w, 1 - f.x));
+    f.type = type;
+    if (type === 'checkbox' || type === 'signature') f.autofill = f.placeholder = f.font_size = undefined;
+    if (type !== 'number') f.min = f.max = undefined;
+    if (type !== 'date') f.format = undefined;
+    if (type !== 'select') f.options = undefined;
+    else if (!f.options?.length) f.options = ['Option A', 'Option B'];
+    touch();
+  }
+
   function duplicateField(f: Field) {
     if (fieldLocked(f) || sectionLocked(f.section)) return;
     const c: Field = { ...$state.snapshot(f), id: randomId(), name: uniqueName(f.name), y: clamp(f.y + f.h + 0.005, 0, 1 - f.h) };
@@ -443,15 +460,15 @@
           {#if fieldLocked(sel)}<p class="small muted">🔒 Existing signed field. Duplicate the template to edit it.</p>{/if}
           <fieldset disabled={fieldLocked(sel)}>
           <div class="row"><h3 class="grow" style="margin:0">Field</h3><button class="small ghost" onclick={() => (selected = null)}>✕</button></div>
-          <div class="field" style="margin-top:10px"><label for="fn">Name (shown to signer, unique)</label><input id="fn" bind:value={sel.name} oninput={touch} /></div>
-          <div class="grid2">
-            <div class="field"><label for="ft">Type</label>
-              <select id="ft" bind:value={sel.type} onchange={() => { if (sel!.type === 'checkbox') sel!.autofill = undefined; touch(); }}>{#each KINDS as k}<option value={k.kind}>{k.label}</option>{/each}</select>
+          <div class="field" style="margin-top:10px"><span class="small muted" id="ft">Type (click to change)</span>
+            <div class="types" role="group" aria-labelledby="ft">
+              {#each KINDS as k}<button type="button" class="small" aria-pressed={sel.type === k.kind} onclick={() => changeType(sel!, k.kind)}>{k.icon} {k.label}</button>{/each}
             </div>
+          </div>
+          <div class="field"><label for="fn">Name (shown to signer, unique)</label><input id="fn" bind:value={sel.name} oninput={touch} /></div>
             <div class="field"><label for="fs">Section</label>
               <select id="fs" bind:value={sel.section} onchange={touch}>{#each t.sections as s}<option value={s.id} disabled={sectionLocked(s.id)}>{s.name}{sectionLocked(s.id) ? ' (locked)' : ''}</option>{/each}</select>
             </div>
-          </div>
           <div class="row" style="margin-bottom:10px">
             <label class="inline"><input type="checkbox" bind:checked={sel.required} onchange={touch} /> required</label>
           </div>
@@ -600,6 +617,8 @@
   .efield.selected { outline: 2px solid var(--c); outline-offset: 1px; background: color-mix(in srgb, var(--c) 26%, transparent); z-index: 2; }
   .lbl { position: absolute; left: 2px; top: 50%; transform: translateY(-50%); font-size: 11px; color: var(--c); white-space: nowrap; pointer-events: none; font-weight: 600; text-shadow: 0 0 2px white, 0 0 2px white; overflow: hidden; max-width: calc(100% - 4px); }
   .handle { position: absolute; right: -5px; bottom: -5px; width: 10px; height: 10px; background: white; border: 2px solid var(--c); border-radius: 2px; cursor: nwse-resize; }
+  .types { display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px; margin-top: 4px; }
+  .types [aria-pressed='true'] { background: var(--accent-soft); border-color: var(--accent); color: var(--accent-text); }
   .section { border-left: 3px solid var(--c); padding: 6px 0 6px 10px; margin: 8px 0; }
   .flist { display: block; width: 100%; text-align: left; border: 0; padding: 4px 6px; background: transparent; font-weight: 400; justify-content: flex-start; }
   .flist.on { background: var(--accent-soft); }

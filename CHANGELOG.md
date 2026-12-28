@@ -21,6 +21,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - The **Hand-out log** category is now called **Continuous**. Existing templates keep their category, and the API still uses the value `handout`.
+- Date fields add the dots while you type: `24122026` becomes `24.12.2026`.
+- The template editor shows the field types as buttons, so an existing field can be switched with one click. Settings the new type does not have are removed; before, they could make saving fail. Fields in signed templates stay locked.
+- DocuSeal's placeholder names such as "Erste Partei" or "First Party" no longer appear, also on templates that were imported earlier. The signing page shows no heading when a document has only one, unnamed section.
 
 ### Fixed
 

@@ -2,7 +2,7 @@
   // Native date inputs follow the browser's locale, so dates are typed as dd.mm.yyyy text. The
   // native control is only used for its calendar popup.
   import { untrack } from 'svelte';
-  import { isoToText, textToIso } from './datetime';
+  import { dotDate, isoToText, textToIso } from './datetime';
 
   let { value = $bindable(), id, label, min, required = false }: {
     /** `YYYY-MM-DD`, or the text as typed while it is not a valid date. */
@@ -52,8 +52,12 @@
     placeholder="dd.mm.yyyy"
     aria-label={label}
     {required}
-    bind:value={text}
-    oninput={() => (value = parse(text))}
+    value={text}
+    oninput={(e) => {
+      dotDate(e);
+      text = e.currentTarget.value;
+      value = parse(text);
+    }}
     onblur={() => (text = isoToText(parse(text)))}
   />
   <input class="picker" type="date" tabindex="-1" aria-hidden="true" {min} bind:this={picker} onchange={pick} />

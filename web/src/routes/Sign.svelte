@@ -2,7 +2,7 @@
   import { onDestroy, tick } from 'svelte';
   import { request, ApiError, CHECKED, downloadBlob, type Field, type Section, fmtDate, fmtDateTime } from '../lib/api';
   import DateInput from '../lib/DateInput.svelte';
-  import { textToIso, isoToText } from '../lib/datetime';
+  import { dotDate, textToIso, isoToText } from '../lib/datetime';
   import { openPdf, openPdfBlob, type PdfDoc } from '../lib/pdf';
   import PdfPreview from '../lib/PdfPreview.svelte';
   import PdfViewer from '../lib/PdfViewer.svelte';
@@ -170,6 +170,8 @@
   }
 
   const sections = $derived(form?.template.sections ?? []);
+  /** The only section, still with its default name: a heading would tell the signer nothing. */
+  const unnamed = $derived(sections.length === 1 && sections[0].name === 'Main');
   const doneSections = $derived(sections.filter((s) => form?.sections[s.id]?.done));
   const openSections = $derived(form ? editableSections(form) : []);
   const openRequired = $derived(openSections.filter((s) => s.required));
@@ -440,7 +442,7 @@
       {#each f.options ?? [] as o}<option value={o}>{o}</option>{/each}
     </select>
   {:else if f.type === 'date'}
-    <input class="cell" id="in-{f.id}" type="text" inputmode="numeric" autocomplete="off" aria-label="{f.name} (dd.mm.yyyy)" placeholder="dd.mm.yyyy" value={isoToText(input[f.id] ?? '')} onchange={(e) => (input[f.id] = textToIso(e.currentTarget.value) ?? e.currentTarget.value.trim())} />
+    <input class="cell" id="in-{f.id}" type="text" inputmode="numeric" autocomplete="off" aria-label="{f.name} (dd.mm.yyyy)" placeholder="dd.mm.yyyy" value={isoToText(input[f.id] ?? '')} oninput={dotDate} onchange={(e) => (input[f.id] = textToIso(e.currentTarget.value) ?? e.currentTarget.value.trim())} />
   {:else if f.type === 'number'}
     <input class="cell" id="in-{f.id}" type="number" step="any" min={f.min} max={f.max} aria-label={f.name} placeholder={f.placeholder ?? f.name} value={input[f.id] ?? ''} oninput={(e) => (input[f.id] = e.currentTarget.value)} />
   {:else}
@@ -529,7 +531,7 @@
         <div class="card">
           <h3>Completed</h3>
           {#each doneSections as s (s.id)}
-            <div class="sec done">✓ {s.name} <span class="muted small">{fmtDateTime(form.sections[s.id]?.at)}</span></div>
+            <div class="sec done">✓ {unnamed ? 'Signed' : s.name} <span class="muted small">{fmtDateTime(form.sections[s.id]?.at)}</span></div>
           {/each}
         </div>
       {/if}
@@ -543,14 +545,16 @@
       {#if mode === 'form'}
         {#each [...openRequired, ...visibleOptional] as s (s.id)}
           <div class={['card sec-card', { inactive: !active[s.id] }]}>
-            <div class="row">
-              <h3 class="grow" style="margin:0">{s.name}</h3>
-              {#if s.required}
-                <span class="badge pending">required</span>
-              {:else}
-                <label class="inline"><input type="checkbox" bind:checked={active[s.id]} /> fill now</label>
-              {/if}
-            </div>
+            {#if !unnamed || !s.required}
+              <div class="row">
+                {#if !unnamed}<h3 class="grow" style="margin:0">{s.name}</h3>{/if}
+                {#if s.required}
+                  <span class="badge pending">required</span>
+                {:else}
+                  <label class="inline"><input type="checkbox" bind:checked={active[s.id]} /> fill now</label>
+                {/if}
+              </div>
+            {/if}
             {#if active[s.id]}
               <div class="fields">
                 {#each fieldsOf(s.id) as f (f.id)}
