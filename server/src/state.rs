@@ -70,30 +70,7 @@ impl AppState {
             .journal_mode(SqliteJournalMode::Wal)
             .foreign_keys(true);
         let pool = SqlitePoolOptions::new().max_connections(8).connect_with(opts).await?;
-        // schema.sql only creates missing tables, so a database from 0.0.3 or earlier would keep
-        // its old tables and fail on the first new column with a bare SQL error.
-        let (has_persons, has_name_key): (bool, bool) = sqlx::query_as(
-            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'persons'), \
-                    EXISTS(SELECT 1 FROM pragma_table_info('persons') WHERE name = 'name_key')",
-        )
-        .fetch_one(&pool)
-        .await?;
-        anyhow::ensure!(
-            !has_persons || has_name_key,
-            "{} was created by pdfsign 0.0.3 or earlier, which this version cannot open. \
-             Stop pdfsign, move the data folder aside, start with an empty DATA_DIR, and re-import from DocuSeal if needed",
-            db_path.display()
-        );
-        sqlx::raw_sql(include_str!("schema.sql")).execute(&pool).await.context("creating the database schema")?;
-        let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
-        let has_category: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM pragma_table_info('templates') WHERE name = 'category')")
-            .fetch_one(&mut *tx).await?;
-        if !has_category {
-            sqlx::query("ALTER TABLE templates ADD COLUMN category TEXT NOT NULL DEFAULT 'standard' CHECK (category IN ('standard', 'handout'))")
-                .execute(&mut *tx).await.context("adding template categories")?;
-        }
-        tx.commit().await?;
-        crate::activity::move_connection_errors(&pool).await.context("updating calendar connection history")?;
+        crate::db::migrate(&mut *pool.acquire().await?).await.with_context(|| format!("opening {}", db_path.display()))?;
         let workers = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(2).max(2);
         let state = Self {
             pool,
@@ -146,11 +123,10 @@ impl AppState {
 
     /// The parsed template PDF, from the cache when its hash still matches.
     pub async fn template_document(&self, template_id: &str, sha256: &str) -> AppResult<Arc<lopdf::Document>> {
-        if let Some((hash, doc, _)) = self.templates.lock().unwrap().get(template_id) {
-            if hash == sha256 {
+        if let Some((hash, doc, _)) = self.templates.lock().unwrap().get(template_id)
+            && hash == sha256 {
                 return Ok(doc.clone());
             }
-        }
         let bytes = crate::service::template_pdf(self, template_id).await?;
         let (doc, bytes, hash) = self.blocking(move || -> anyhow::Result<_> {
             let doc = crate::pdf::load(&bytes)?;

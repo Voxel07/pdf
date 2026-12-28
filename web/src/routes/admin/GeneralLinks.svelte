@@ -72,9 +72,10 @@
       p{font-size:18px;color:#444}.qr svg{width:420px;height:420px}.url{font-family:monospace;font-size:14px;color:#666;word-break:break-all}</style>
       <h1>${esc(templateName)}</h1>${l.label ? `<p>${esc(l.label)}</p>` : ''}
       <p>Scan the code, enter your name and sign on your phone.</p>
-      <div class="qr">${svg}</div><div class="url">${esc(l.url)}</div>
-      <script>setTimeout(() => print(), 300)<\/script>`);
+      <div class="qr">${svg}</div><div class="url">${esc(l.url)}</div>`);
     w.document.close();
+    // started from here: the content security policy also blocks inline scripts in the poster
+    setTimeout(() => w.print(), 300);
   }
 </script>
 

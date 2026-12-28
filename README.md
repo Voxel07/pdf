@@ -85,7 +85,7 @@ Use the exact HTTPS `issuer` in authentik's discovery document, including the tr
 ### 2. Discord bot
 
 1. Create an application and bot at <https://discord.com/developers/applications>. Under **Bot**, enable **Message Content Intent**. Install it to your server using the `bot` scope. Give it **View Channel** and **Send Messages** where you want it to answer commands or post staff notifications.
-2. To enable signing commands, log into pdfsign as an admin. Go to **API & export → Generate token** and put the token in `PDFSIGN_API_KEY`. For an events-only bot, enable `EVENTS_ENABLED` and leave the signing API key blank.
+2. To enable signing commands, log into pdfsign as an admin. Go to **API & export → Generate token**, keep **Full access**, and put the token in `PDFSIGN_API_KEY`. For an events-only bot, enable `EVENTS_ENABLED` and leave the signing API key blank.
 3. Set `DISCORD_TOKEN` to the Discord bot token and set the template slugs `EVENT_TEMPLATE` / `EQUIPMENT_TEMPLATE`. Set `DISCORD_GUILD_ID` to limit server commands to one server, or leave it blank to serve every server the bot joins.
 4. Run `docker compose up -d bot`, then type `!help` in Discord. Unknown `!` commands also show the help menu.
 
@@ -193,7 +193,7 @@ docker compose run --rm -v calendar_calendar-data:/calendar-data pdfsign \
 docker compose --profile calendar start calendar pdfsign
 ```
 
-Only archives made by this pdfsign version can be restored. Pass `--signing-only` to restore just signing data from a combined archive. The restore validates all selected data before replacing live files and retains the previous data in private `.pre-restore-*` folders. Reissue signing API keys, personal links, and scoped calendar tokens or feeds after a restore. General links are disabled and must be re-enabled and shared using their new URLs. Pending calendar webhooks are discarded to avoid replaying changes.
+Archives made by this or an earlier pdfsign version (0.0.4 or later) can be restored; the database is upgraded in the process. Archives from a newer version are refused. Pass `--signing-only` to restore just signing data from a combined archive. The restore validates all selected data before replacing live files and retains the previous data in private `.pre-restore-*` folders. Reissue signing API keys, personal links, and scoped calendar tokens or feeds after a restore. General links are disabled and must be re-enabled and shared using their new URLs. Pending calendar webhooks are discarded to avoid replaying changes.
 
 ### Import from DocuSeal
 
@@ -225,7 +225,7 @@ Then export the PDFs from the panel below the result.
 
 ## Bot / integration API
 
-All endpoints need `Authorization: Bearer <token>`.
+All endpoints need `Authorization: Bearer <token>`. Create tokens under **API & export** or with `pdfsign create-api-key <name>`. A token has full access unless it is limited to **Document status only** (`--status-only`), and never expires unless it gets an expiry (`--expires-days <n>`). A status token can use `GET /api/v1/templates` and `GET /api/v1/persons/{discord_id}/status`, where the submission is reduced to its status and dates, without a link.
 
 ```
 GET  /api/v1/templates
@@ -272,5 +272,7 @@ cd web && bun install && bun run dev
 # bot
 cd bot && bun install && bun run start
 ```
+
+The database is upgraded automatically at startup. An older pdfsign cannot use it afterwards, so make a backup before upgrading.
 
 Text is drawn with the PDF standard Helvetica font (WinAnsi). Latin characters including umlauts work. Characters outside that set are shown as `?`.

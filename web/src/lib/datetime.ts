@@ -2,7 +2,7 @@
 const pad = (n: number) => String(n).padStart(2, '0');
 
 export const formatDate = (d: Date) => `${pad(d.getDate())}.${pad(d.getMonth() + 1)}.${String(d.getFullYear()).padStart(4, '0')}`;
-export const formatTime = (d: Date) => `${pad(d.getHours())}:${pad(d.getMinutes())}`;
+const formatTime = (d: Date) => `${pad(d.getHours())}:${pad(d.getMinutes())}`;
 export const formatDateTime = (d: Date) => `${formatDate(d)} ${formatTime(d)}:${pad(d.getSeconds())}`;
 
 /** `2026-12-24` as `24.12.2026`; anything else is returned unchanged. */
@@ -18,7 +18,7 @@ export function textToIso(text: string): string | undefined {
 }
 
 /** Puts the dots of `dd.mm.yyyy` into a date while it is typed; other text is returned unchanged. */
-export function withDots(text: string): string {
+function withDots(text: string): string {
   if (!/^[\d.]*$/.test(text)) return text;
   const parts = [''];
   for (const c of text) {

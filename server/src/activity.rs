@@ -124,31 +124,33 @@ pub async fn connection_errors(pool: &SqlitePool) -> sqlx::Result<Vec<Entry>> {
         .fetch_all(pool).await
 }
 
-pub async fn move_connection_errors(pool: &SqlitePool) -> sqlx::Result<()> {
-    sqlx::query(
-        "UPDATE activity_log SET category = 'connection', message =
-            CASE WHEN message GLOB '* /api/events/calendar/* failed: *'
-                 THEN substr(message, 1, instr(message, ' /api/events/calendar/') - 1) || ' /api/events/calendar/. failed: ' ||
-                      substr(message, instr(message, ' failed: ') + length(' failed: '))
-                 ELSE message END
-         WHERE category = 'server' AND (message GLOB '* /api/events/* failed: *'
-            OR message GLOB '* /api/admin/events failed: *' OR message GLOB '* /api/admin/events/* failed: *')",
-    ).execute(pool).await?;
-    Ok(())
+/// Errors of the last 24 hours, without calendar connection problems.
+pub async fn recent_errors(pool: &SqlitePool) -> sqlx::Result<i64> {
+    sqlx::query_scalar("SELECT COUNT(*) FROM activity_log WHERE category <> 'connection' AND level = 'error' AND created_at >= ?")
+        .bind((chrono::Utc::now() - chrono::Duration::hours(24)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
+        .fetch_one(pool)
+        .await
+}
+
+pub async fn categories(pool: &SqlitePool) -> sqlx::Result<Vec<String>> {
+    sqlx::query_scalar("SELECT DISTINCT category FROM activity_log WHERE category <> 'connection' ORDER BY category").fetch_all(pool).await
 }
 
 /// Message of a failed request, attached to the response by `AppError::into_response`.
 #[derive(Clone)]
 pub struct FailedRequest(pub String);
 
-/// Hides signing link tokens (long alphanumeric segments) in a request path. Record IDs are
-/// UUIDs (with dashes) and stay readable.
+/// Hides signing link tokens and QR session handles (long alphanumeric segments) in a request
+/// path. Record IDs are UUIDs (with dashes) and stay readable.
 fn redact_path(path: &str) -> String {
     if path.starts_with("/api/events/calendar/") {
         return "/api/events/calendar/.".into();
     }
     path.split('/')
-        .map(|seg| if seg.len() >= 12 && seg.chars().all(|c| c.is_ascii_alphanumeric()) { "…" } else { seg })
+        .map(|seg| {
+            let token = seg.strip_prefix("qr-").unwrap_or(seg);
+            if token.len() >= 12 && token.chars().all(|c| c.is_ascii_alphanumeric()) { "…" } else { seg }
+        })
         .collect::<Vec<_>>()
         .join("/")
 }
@@ -168,4 +170,15 @@ pub async fn record_errors(State(state): State<AppState>, req: Request, next: Ne
         error(&state.pool, category, None, format!("{what} failed: {detail}")).await;
     }
     res
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn link_tokens_and_session_handles_are_hidden_but_record_ids_are_not() {
+        let redact = super::redact_path;
+        assert_eq!(redact("/api/public/s/abcdefghijklmnopqrstuvwxyz/form"), "/api/public/s/…/form");
+        assert_eq!(redact("/api/public/s/qr-abcdefghijklmnopqrstuvwxyz012345/submit"), "/api/public/s/…/submit");
+        assert_eq!(redact("/api/admin/submissions/0b7a4c1e-7a3f-4a52-9d6c-2f7b1f0e9a11"), "/api/admin/submissions/0b7a4c1e-7a3f-4a52-9d6c-2f7b1f0e9a11");
+    }
 }

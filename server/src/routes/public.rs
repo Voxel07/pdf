@@ -250,15 +250,12 @@ async fn template_pdf(
 struct SubmitReq {
     values: HashMap<String, String>,
     /// The PDF the signer was shown. Entries for another one are refused.
-    pdf_sha256: Option<String>,
+    pdf_sha256: String,
 }
 
 impl SubmitReq {
     fn check_pdf(&self, t: &Template) -> AppResult<()> {
-        match &self.pdf_sha256 {
-            Some(shown) if *shown != t.pdf_sha256 => Err(service::template_changed()),
-            _ => Ok(()),
-        }
+        if self.pdf_sha256 != t.pdf_sha256 { Err(service::template_changed()) } else { Ok(()) }
     }
 }
 
@@ -295,7 +292,7 @@ async fn submit(
         &t,
         &person,
         &req.values,
-        SubmitContext { signer_name: &person.name, ip: &ip, user_agent: &ua, session_hash: Some(&session_hash) },
+        SubmitContext { signer_name: &person.name, ip: &ip, user_agent: &ua, session_hash: &session_hash },
     )
     .await?;
     let msg = if first_signing {
@@ -368,18 +365,6 @@ async fn signed_pdf(
 // ---------------------------------------------------------------------------------------
 // General links (QR codes): identify by name (+ zip if ambiguous), then sign on the spot.
 
-async fn active_link<'e>(ex: impl sqlx::SqliteExecutor<'e>, token: &str) -> AppResult<PublicLink> {
-    let link: PublicLink = sqlx::query_as("SELECT * FROM public_links WHERE token = ?")
-        .bind(token)
-        .fetch_optional(ex)
-        .await?
-        .ok_or_else(|| AppError::not_found("this link is invalid"))?;
-    let expired = link.expires_at.as_deref().and_then(parse_ts).is_some_and(|e| e <= Utc::now());
-    if !link.active || expired {
-        return Err(AppError::new(StatusCode::GONE, "inactive", "this link is no longer active"));
-    }
-    Ok(link)
-}
 
 async fn link_info(State(st): State<AppState>, Path(token): Path<String>) -> AppResult<Json<Value>> {
     let link = active_link(&st.pool, &token).await?;
@@ -416,7 +401,6 @@ async fn link_identify(
     }).await? {
         Identified::NeedZip => return Ok(Json(json!({ "result": "need_zip", "reason": "verify" }))),
         Identified::Person(p) => p,
-        Identified::New(_, _) => unreachable!("creation is handled under the write lock"),
     };
     let subs: Vec<Submission> = sqlx::query_as(
         "SELECT * FROM submissions WHERE person_id = ? AND template_id = ? AND status != 'revoked' ORDER BY created_at DESC",

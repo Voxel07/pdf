@@ -7,7 +7,7 @@ use axum::{Json, Router};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-use crate::auth::ApiClient;
+use crate::auth::{AnyApiClient, ApiAccess, ApiClient};
 use crate::models::*;
 use crate::routes::public::pdf_response;
 use crate::service::*;
@@ -25,7 +25,7 @@ pub fn router() -> Router<AppState> {
         .route("/submissions/{id}/pdf", get(submission_pdf))
 }
 
-async fn templates(_c: ApiClient, State(st): State<AppState>) -> AppResult<Json<Value>> {
+async fn templates(_c: AnyApiClient, State(st): State<AppState>) -> AppResult<Json<Value>> {
     let list = list_templates(&st.pool, false).await?;
     Ok(Json(json!(list
         .iter()
@@ -73,12 +73,12 @@ struct PutPerson {
 }
 
 async fn put_person(
-    _c: ApiClient,
+    c: ApiClient,
     State(st): State<AppState>,
     Path(discord_id): Path<String>,
     Json(req): Json<PutPerson>,
 ) -> AppResult<Json<Value>> {
-    let p = upsert_discord_person(&st.pool, &discord_id, req.name.as_deref(), req.username.as_deref(), req.zip.as_deref()).await?;
+    let p = upsert_discord_person(&st.pool, &c.actor(), &discord_id, req.name.as_deref(), req.username.as_deref(), req.zip.as_deref()).await?;
     Ok(Json(person_view(&st, &p).await?))
 }
 
@@ -89,7 +89,7 @@ struct StatusQuery {
 
 /// Does this Discord user have a valid document for the template?
 async fn status(
-    _c: ApiClient,
+    AnyApiClient(access): AnyApiClient,
     State(st): State<AppState>,
     Path(discord_id): Path<String>,
     Query(q): Query<StatusQuery>,
@@ -107,7 +107,15 @@ async fn status(
     .await?;
     let best = subs.iter().find(|s| validity(&t, s).valid).or_else(|| subs.first());
     let sub_json = match best {
-        Some(s) => Some(submission_json(&st, s, &t).await?),
+        // the full record includes the personal signing link
+        Some(s) if access == ApiAccess::Full => Some(submission_json(&st, s, &t).await?),
+        Some(s) => {
+            let v = validity(&t, s);
+            Some(json!({
+                "status": if v.expired { "expired" } else { s.status.as_str() }, "valid": v.valid,
+                "valid_until": v.valid_until, "completed_at": s.completed_at,
+            }))
+        }
         None => None,
     };
     let valid = best.is_some_and(|s| validity(&t, s).valid);
@@ -134,11 +142,10 @@ struct LinkReq {
 /// Returns the signing link for a user (reusing an open or still valid document).
 async fn create_link(c: ApiClient, State(st): State<AppState>, Json(req): Json<LinkReq>) -> AppResult<Json<Value>> {
     let t = get_template(&st.pool, &req.template).await?;
-    let p = upsert_discord_person(&st.pool, &req.discord_id, req.name.as_deref(), req.username.as_deref(), req.zip.as_deref()).await?;
+    let p = upsert_discord_person(&st.pool, &c.actor(), &req.discord_id, req.name.as_deref(), req.username.as_deref(), req.zip.as_deref()).await?;
     let (sub, created) = find_or_create_submission(&st.pool, &t, &p, req.force_new, None).await?;
     if created {
-        let actor = format!("bot: {}", c.key_name);
-        crate::activity::info(&st.pool, "api", Some(actor.as_str()), format!("signing link for '{}' created for {}", t.name, p.name)).await;
+        crate::activity::info(&st.pool, "api", Some(&c.actor()), format!("signing link for '{}' created for {}", t.name, p.name)).await;
     }
     let mut v = submission_json(&st, &sub, &t).await?;
     v["created"] = json!(created);
@@ -152,8 +159,10 @@ struct LinkAccountsReq {
     new_username: Option<String>,
 }
 
-async fn link_accounts(_c: ApiClient, State(st): State<AppState>, Json(req): Json<LinkAccountsReq>) -> AppResult<Json<Value>> {
+async fn link_accounts(c: ApiClient, State(st): State<AppState>, Json(req): Json<LinkAccountsReq>) -> AppResult<Json<Value>> {
     let p = link_discord_accounts(&st.pool, &req.old_discord_id, &req.new_discord_id, req.new_username.as_deref()).await?;
+    let msg = format!("Discord account {} linked to {} (replaces {})", req.new_discord_id, p.name, req.old_discord_id);
+    crate::activity::info(&st.pool, "person", Some(&c.actor()), msg).await;
     Ok(Json(person_view(&st, &p).await?))
 }
 

@@ -1,6 +1,7 @@
-use std::time::Duration;
-use anyhow::Context;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
+use anyhow::Context;
 use axum::body::Body;
 use axum::extract::{Extension, Path, Request};
 use axum::http::{HeaderMap, Method, StatusCode, header};
@@ -20,7 +21,11 @@ struct Calendar {
     origin: Option<reqwest::Url>,
     token: Option<String>,
     public_url: String,
+    health: Arc<tokio::sync::Mutex<Option<(Instant, bool)>>>,
 }
+
+/// How long the public health endpoint repeats its last answer instead of asking again.
+const HEALTH_CACHE: Duration = Duration::from_secs(15);
 
 fn unavailable() -> AppError {
     AppError::new(StatusCode::SERVICE_UNAVAILABLE, "events_unavailable", "The calendar service is unavailable")
@@ -34,6 +39,7 @@ impl Calendar {
             origin: state.cfg.calendar_url.clone(),
             token: state.cfg.calendar_pdfsign_token.clone(),
             public_url: state.cfg.public_url.trim_end_matches('/').to_owned(),
+            health: Default::default(),
         }
     }
 
@@ -84,11 +90,7 @@ pub fn disabled_router() -> Router<AppState> {
 
 pub fn router(state: &AppState) -> Router<AppState> {
     let calendar = Calendar::from_state(state);
-    let removed = any(|| async { AppError::not_found("Events are managed in the calendar app") });
     Router::new()
-        .route("/api/admin/events", removed.clone())
-        .route("/api/admin/events/{id}", removed.clone())
-        .route("/api/admin/events/{id}/rsvp", removed)
         .route("/api/admin/events/credentials", get(list_credentials).post(issue_credential))
         .route("/api/admin/events/credentials/{id}", axum::routing::delete(revoke_credential))
         .route("/api/events/v1/events", get(integration_list).post(integration_create))
@@ -134,12 +136,21 @@ pub async fn connection_status(state: &AppState) -> (&'static str, Option<String
     }
 }
 
+/// Public, so it answers from a short cache. Requests that arrive during a check share it.
 async fn health(Extension(calendar): Extension<Calendar>) -> AppResult<StatusCode> {
-    check_connection(&calendar).await.map_err(|detail| {
-        tracing::warn!("calendar health: {detail}");
-        unavailable()
-    })?;
-    Ok(StatusCode::NO_CONTENT)
+    let mut last = calendar.health.lock().await;
+    let up = match *last {
+        Some((at, up)) if at.elapsed() < HEALTH_CACHE => up,
+        _ => {
+            let result = check_connection(&calendar).await;
+            if let Err(detail) = &result {
+                tracing::warn!("calendar health: {detail}");
+            }
+            *last = Some((Instant::now(), result.is_ok()));
+            result.is_ok()
+        }
+    };
+    if up { Ok(StatusCode::NO_CONTENT) } else { Err(unavailable()) }
 }
 
 fn event_token(headers: &HeaderMap) -> AppResult<&str> {

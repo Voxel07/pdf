@@ -119,9 +119,11 @@ CREATE TABLE IF NOT EXISTS api_keys (
     id           TEXT PRIMARY KEY,
     name         TEXT NOT NULL,
     key_hash     TEXT NOT NULL UNIQUE,
+    access       TEXT NOT NULL DEFAULT 'full' CHECK (access IN ('full', 'status')),
     created_by   TEXT,
     created_at   TEXT NOT NULL,
-    last_used_at TEXT
+    last_used_at TEXT,
+    expires_at   TEXT
 );
 
 -- Users of the admin UI, authenticated via OIDC (authentik). Role is derived from groups.
@@ -131,7 +133,7 @@ CREATE TABLE IF NOT EXISTS users (
     username      TEXT NOT NULL,
     name          TEXT NOT NULL DEFAULT '',
     email         TEXT,
-    role          TEXT NOT NULL,          -- admin | staff | attendee
+    role          TEXT NOT NULL,          -- admin | staff
     created_at    TEXT NOT NULL,
     last_login_at TEXT NOT NULL,
     sessions_revoked_at TEXT
@@ -155,7 +157,7 @@ CREATE TABLE IF NOT EXISTS oidc_states (
 );
 
 -- General (non-personal) links to a template, e.g. printed as QR code. Whoever opens it
--- identifies by name (+ zip code when the name is ambiguous) and signs on the spot.
+-- identifies by name and zip code and signs on the spot.
 CREATE TABLE IF NOT EXISTS public_links (
     id          TEXT PRIMARY KEY,
     template_id TEXT NOT NULL REFERENCES templates(id) ON DELETE CASCADE,

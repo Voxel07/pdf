@@ -1,5 +1,5 @@
 // Light / dark theme. "system" follows the operating system; the choice is kept per browser.
-export type ThemeChoice = 'system' | 'light' | 'dark';
+type ThemeChoice = 'system' | 'light' | 'dark';
 
 const KEY = 'pdfsign_theme';
 
@@ -20,7 +20,7 @@ function apply() {
 }
 apply();
 
-export function setTheme(choice: ThemeChoice) {
+function setTheme(choice: ThemeChoice) {
   theme.choice = choice;
   try {
     if (choice === 'system') localStorage.removeItem(KEY);

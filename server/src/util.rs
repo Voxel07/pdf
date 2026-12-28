@@ -69,6 +69,7 @@ impl From<sqlx::Error> for AppError {
     fn from(e: sqlx::Error) -> Self {
         match e {
             sqlx::Error::RowNotFound => AppError::not_found("not found"),
+            sqlx::Error::Database(e) if e.is_foreign_key_violation() => AppError::not_found("not found"),
             e => AppError::new(StatusCode::INTERNAL_SERVER_ERROR, "database", e.to_string()),
         }
     }

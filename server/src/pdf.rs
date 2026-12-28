@@ -292,11 +292,10 @@ fn inherited(doc: &Document, page_id: ObjectId, key: &[u8]) -> Option<Object> {
             return None;
         }
         let node = doc.get_dictionary(current).ok()?;
-        if let Ok(v) = node.get(key) {
-            if !matches!(doc.dereference(v), Ok((_, Object::Null)) | Err(_)) {
+        if let Ok(v) = node.get(key)
+            && !matches!(doc.dereference(v), Ok((_, Object::Null)) | Err(_)) {
                 return Some(v.clone());
             }
-        }
         current = node.get(b"Parent").ok()?.as_reference().ok()?;
     }
 }
@@ -441,7 +440,6 @@ fn char_width(b: u8, bold: bool) -> f64 {
     let base = match b {
         32..=126 => HELV[(b - 32) as usize] as f64,
         0xC0..=0xC5 | 0xC8..=0xCB | 0xD2..=0xD6 | 0xD8..=0xDD => 667.0,
-        0xE0..=0xFF => 556.0,
         _ => 556.0,
     };
     if bold { base * 1.06 } else { base }
@@ -464,7 +462,7 @@ fn wrap(text: &str, size: f64, max_w: f64) -> Vec<Vec<u8>> {
             let candidate: Vec<u8> = if cur.is_empty() {
                 w.clone()
             } else {
-                cur.iter().copied().chain([b' ']).chain(w.iter().copied()).collect()
+                cur.iter().copied().chain(*b" ").chain(w.iter().copied()).collect()
             };
             if text_width(&candidate, size, false) <= max_w || cur.is_empty() {
                 cur = candidate;

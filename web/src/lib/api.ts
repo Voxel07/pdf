@@ -201,6 +201,32 @@ export interface PersonGroup {
   name: string;
 }
 
+export interface PersonListItem {
+  id: string;
+  name: string;
+  email: string | null;
+  zip: string | null;
+  notes: string;
+  created_at: string;
+  discord_accounts: { discord_id: string; username: string | null }[];
+  groups: PersonGroup[];
+  submission_count: number;
+  /** Someone else has the same name, in any spelling. */
+  same_name: boolean;
+  /** Continues the list after this person, in the order that was asked for. */
+  sort_key: string;
+}
+
+export interface ApiKey {
+  id: string;
+  name: string;
+  access: 'full' | 'status';
+  created_by: string | null;
+  created_at: string;
+  last_used_at: string | null;
+  expires_at: string | null;
+}
+
 export function fmtDate(s?: string | null) {
   if (!s) return '—';
   // Date-only values describe a local calendar day, rather than midnight in UTC.

@@ -1,11 +1,11 @@
 //! Scheduled backups.
 //!
 //! A backup briefly pauses the app: every state-changing request holds a read guard on
-//! `AppState::gate`; the backup takes the write guard, which waits for in-flight requests to
+//! `AppState::gate` while it is handled (see [`write_gate`]); the backup takes the write guard, which waits for in-flight requests to
 //! finish and holds new ones until the snapshot is taken (they are delayed, not rejected).
 //! While paused, the WAL is checkpointed and `VACUUM INTO` writes a consistent copy of the
-//! database; the template PDFs it references are copied after the pause (they never change
-//! once written). Event deployments also snapshot the separate
+//! database; the template PDFs it references are copied after the pause (a PDF is not
+//! replaced while a backup runs). Event deployments also snapshot the separate
 //! calendar database. Staging directories and published archives are private to the owner.
 
 use std::fs::{DirBuilder, File, OpenOptions};
@@ -15,9 +15,9 @@ use std::time::Instant;
 
 use anyhow::{bail, Context};
 use axum::extract::{Request, State};
-use axum::http::Method;
+use axum::http::{Method, StatusCode};
 use axum::middleware::Next;
-use axum::response::Response;
+use axum::response::{IntoResponse, Response};
 use chrono::{DateTime, Duration, Local, NaiveDate, NaiveDateTime, NaiveTime, TimeZone, Utc};
 use serde::{Deserialize, Serialize};
 use sqlx::{ConnectOptions, Connection, SqliteConnection, sqlite::SqliteConnectOptions};
@@ -161,7 +161,7 @@ fn local_to_utc(t: NaiveDateTime) -> DateTime<Utc> {
 /// on `anchor_day`. Whole-day intervals step in local calendar days, so runs stay at `start`
 /// across DST changes. Other intervals step in hours from that day's `start`.
 pub fn next_run(start: NaiveTime, interval_hours: u32, anchor_day: NaiveDate, after: DateTime<Utc>) -> DateTime<Utc> {
-    if interval_hours % 24 == 0 {
+    if interval_hours.is_multiple_of(24) {
         let days = (interval_hours / 24) as i64;
         let today = after.with_timezone(&Local).date_naive();
         let k = (today - anchor_day).num_days().div_euclid(days);
@@ -216,17 +216,56 @@ fn ensure_writable(dir: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Largest request body and how long a client may take to send it. The route's own
+/// `DefaultBodyLimit` still applies; this bounds what is received before the write gate.
+fn body_limits(path: &str) -> (usize, std::time::Duration) {
+    const KB: usize = 1024;
+    if path.starts_with("/api/admin/") {
+        (64 * KB * KB, std::time::Duration::from_secs(600))
+    } else if path.starts_with("/api/public/s/") && (path.ends_with("/submit") || path.ends_with("/preview.pdf")) {
+        (16 * KB * KB, std::time::Duration::from_secs(120))
+    } else {
+        (256 * KB, std::time::Duration::from_secs(20))
+    }
+}
+
 /// Middleware: state-changing requests wait while a backup snapshot is being taken.
+///
+/// The gate is fair, so a waiting writer (a backup or a reset) blocks every later request
+/// until the current ones are done. Nothing may therefore hold or queue for it at the pace of
+/// a client: admin requests need a session first, and the whole body is received beforehand.
 pub async fn write_gate(State(state): State<AppState>, req: Request, next: Next) -> Response {
-    let path = req.uri().path();
-    if req.method() == Method::DELETE && path == "/api/admin/data" {
+    let path = req.uri().path().to_owned();
+    // Auth callbacks can write records.
+    if matches!(*req.method(), Method::GET | Method::HEAD | Method::OPTIONS) && !path.starts_with("/auth/") {
+        return next.run(req).await;
+    }
+    let reset = req.method() == Method::DELETE && path == "/api/admin/data";
+    if path.starts_with("/api/admin/") {
+        match crate::auth::session_user(&state, req.headers()).await {
+            Ok(Some(user)) if user.is_staff() => {
+                if reset && !user.is_admin() {
+                    return crate::auth::admin_required().into_response();
+                }
+            }
+            Ok(_) => return AppError::unauthorized().into_response(),
+            Err(e) => return e.into_response(),
+        }
+    }
+    let (limit, time) = body_limits(&path);
+    let (parts, body) = req.into_parts();
+    let body = match tokio::time::timeout(time, axum::body::to_bytes(body, limit)).await {
+        Ok(Ok(bytes)) => bytes,
+        Ok(Err(_)) => return AppError::new(StatusCode::PAYLOAD_TOO_LARGE, "too_large", "the request is too large or was interrupted").into_response(),
+        Err(_) => return AppError::new(StatusCode::REQUEST_TIMEOUT, "timeout", "the request took too long to arrive").into_response(),
+    };
+    let req = Request::from_parts(parts, body.into());
+    if reset {
         let _guard = state.gate.write().await;
         return next.run(req).await;
     }
-    // Auth callbacks can write records. Manual backups take their own guard.
-    let read_only = matches!(*req.method(), Method::GET | Method::HEAD | Method::OPTIONS)
-        && !path.starts_with("/auth/");
-    if read_only || path == "/api/admin/backup/run" {
+    // Manual backups take their own guard.
+    if path == "/api/admin/backup/run" {
         return next.run(req).await;
     }
     let _guard = state.gate.clone().read_owned().await;
@@ -260,13 +299,12 @@ pub async fn run_backup(state: &AppState, trigger: &str) -> AppResult<BackupStat
             status.last_error = Some(format!("{e:#}"));
         }
     }
-    if cfg.enabled {
-        if let Ok(start) = validate(&cfg) {
+    if cfg.enabled
+        && let Ok(start) = validate(&cfg) {
             // a manual or CLI run does not move the schedule
             let prev = status.next_run_at.as_deref().and_then(parse_ts);
             status.next_run_at = Some(reschedule(start, cfg.interval_hours, prev, trigger != "schedule", Utc::now()).to_rfc3339());
         }
-    }
     set_setting(state, "backup_status", &status).await?;
     Ok(status)
 }
@@ -350,7 +388,7 @@ async fn copy_template_pdfs(state: &AppState, snapshot_dir: &Path) -> anyhow::Re
     let templates: Vec<(String, String)> = sqlx::query_as("SELECT id, pdf_sha256 FROM templates").fetch_all(&mut conn).await.context("reading templates")?;
     conn.close().await?;
     for (id, _) in &templates {
-        anyhow::ensure!(uuid::Uuid::parse_str(&id).is_ok(), "invalid template id {id}");
+        anyhow::ensure!(uuid::Uuid::parse_str(id).is_ok(), "invalid template id {id}");
         let name = format!("{id}.pdf");
         tokio::fs::copy(state.cfg.data_dir.join("templates").join(&name), snapshot_dir.join("templates").join(&name))
             .await
@@ -422,11 +460,10 @@ pub fn spawn_scheduler(state: AppState) {
                 continue;
             }
             let due = status.next_run_at.as_deref().and_then(parse_ts).is_none_or(|t| t <= Utc::now());
-            if due {
-                if let Err(e) = run_backup(&state, "schedule").await {
+            if due
+                && let Err(e) = run_backup(&state, "schedule").await {
                     crate::activity::error(&state.pool, "backup", Some("schedule"), format!("scheduled backup: {}", e.message)).await;
                 }
-            }
         }
     });
 }
@@ -476,44 +513,31 @@ async fn writable_snapshot(path: &Path) -> anyhow::Result<SqliteConnection> {
         .journal_mode(sqlx::sqlite::SqliteJournalMode::Delete).connect().await?)
 }
 
-const SESSION_TABLES: [(&str, &str); 3] = [
-    ("user_sessions", "DELETE FROM user_sessions"),
-    ("signer_sessions", "DELETE FROM signer_sessions"),
-    ("oidc_states", "DELETE FROM oidc_states"),
-];
+const CLEAR_SESSIONS: &str = "DELETE FROM user_sessions; DELETE FROM signer_sessions; DELETE FROM oidc_states;";
 
 async fn clear_signing_sessions(dir: &Path) -> anyhow::Result<()> {
     let mut conn = writable_snapshot(&dir.join("pdfsign.db")).await?;
-    clear_tables(&mut conn, &SESSION_TABLES).await?;
+    sqlx::raw_sql(CLEAR_SESSIONS).execute(&mut conn).await?;
     conn.close().await?;
     Ok(())
 }
 
-async fn clear_tables(conn: &mut SqliteConnection, tables: &[(&str, &'static str)]) -> anyhow::Result<()> {
-    for &(table, delete) in tables {
-        if has_table(conn, table).await? {
-            sqlx::query(delete).execute(&mut *conn).await?;
-        }
-    }
-    Ok(())
-}
-
+/// Brings a restored database to the current schema, then replaces everything that grants access.
 async fn retire_signing_credentials(dir: &Path) -> anyhow::Result<()> {
     let mut conn = writable_snapshot(&dir.join("pdfsign.db")).await?;
+    crate::db::migrate(&mut conn).await?;
     let mut tx = conn.begin().await?;
-    clear_tables(&mut tx, &SESSION_TABLES).await?;
-    clear_tables(&mut tx, &[("api_keys", "DELETE FROM api_keys")]).await?;
+    sqlx::raw_sql(CLEAR_SESSIONS).execute(&mut *tx).await?;
+    sqlx::query("DELETE FROM api_keys").execute(&mut *tx).await?;
     let ids: Vec<String> = sqlx::query_scalar("SELECT id FROM submissions").fetch_all(&mut *tx).await?;
     for id in ids {
         sqlx::query("UPDATE submissions SET token = ?, failed_attempts = 0 WHERE id = ?")
             .bind(random_token(26)).bind(id).execute(&mut *tx).await?;
     }
-    if has_table(&mut tx, "public_links").await? {
-        let ids: Vec<String> = sqlx::query_scalar("SELECT id FROM public_links").fetch_all(&mut *tx).await?;
-        for id in ids {
-            sqlx::query("UPDATE public_links SET token = ?, active = 0 WHERE id = ?")
-                .bind(random_token(26)).bind(id).execute(&mut *tx).await?;
-        }
+    let ids: Vec<String> = sqlx::query_scalar("SELECT id FROM public_links").fetch_all(&mut *tx).await?;
+    for id in ids {
+        sqlx::query("UPDATE public_links SET token = ?, active = 0 WHERE id = ?")
+            .bind(random_token(26)).bind(id).execute(&mut *tx).await?;
     }
     tx.commit().await?;
     conn.close().await?;
@@ -523,11 +547,10 @@ async fn retire_signing_credentials(dir: &Path) -> anyhow::Result<()> {
 async fn retire_calendar_credentials(path: &Path) -> anyhow::Result<()> {
     let mut conn = writable_snapshot(path).await?;
     let mut tx = conn.begin().await?;
-    clear_tables(&mut tx, &[
-        ("event_credentials", "DELETE FROM event_credentials"),
-        ("calendar_api_tokens", "DELETE FROM calendar_api_tokens"),
-        ("webhook_outbox", "DELETE FROM webhook_outbox"),
-    ]).await?;
+    sqlx::raw_sql("DELETE FROM event_credentials; DELETE FROM webhook_outbox;").execute(&mut *tx).await?;
+    if has_table(&mut tx, "calendar_api_tokens").await? {
+        sqlx::query("DELETE FROM calendar_api_tokens").execute(&mut *tx).await?;
+    }
     tx.commit().await?;
     conn.close().await?;
     Ok(())

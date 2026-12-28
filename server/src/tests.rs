@@ -4,6 +4,7 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 
+use crate::auth::ApiAccess;
 use crate::models::*;
 use crate::service::*;
 use crate::state::{AppState, Config};
@@ -47,35 +48,55 @@ async fn env_with_calendar(events_enabled: bool, url: Option<reqwest::Url>, toke
     Env { st: AppState::new(cfg).await.unwrap(), root }
 }
 
-#[tokio::test]
-async fn databases_from_earlier_versions_are_refused_with_a_clear_error() {
-    let e = env().await;
-    // reopening a current database works
-    AppState::new(clone_config(&e.st.cfg)).await.unwrap();
-    // a 0.0.3 persons table has no name_key column
-    let data_dir = e.root.join("old-data");
-    std::fs::create_dir_all(&data_dir).unwrap();
-    let opts = sqlx::sqlite::SqliteConnectOptions::new().filename(data_dir.join("pdfsign.db")).create_if_missing(true);
-    let pool = sqlx::SqlitePool::connect_with(opts).await.unwrap();
-    sqlx::raw_sql("CREATE TABLE persons (id TEXT PRIMARY KEY, name TEXT NOT NULL, created_at TEXT NOT NULL)")
-        .execute(&pool)
-        .await
-        .unwrap();
-    pool.close().await;
-    let err = AppState::new(Config { data_dir, ..clone_config(&e.st.cfg) }).await.err().unwrap();
-    assert!(format!("{err:#}").contains("pdfsign 0.0.3 or earlier"), "{err:#}");
+/// Puts a current database back to what 0.1.2 left behind.
+async fn undo_migration(st: &AppState) {
+    sqlx::raw_sql("ALTER TABLE templates DROP COLUMN category; ALTER TABLE api_keys DROP COLUMN access;
+                   ALTER TABLE api_keys DROP COLUMN expires_at; PRAGMA user_version = 0;")
+        .execute(&st.pool).await.unwrap();
 }
 
 #[tokio::test]
-async fn existing_templates_default_to_standard_after_upgrade() {
+async fn databases_are_upgraded_once_and_newer_ones_are_refused() {
     let e = env().await;
-    let t = template(&e.st, 1).await;
-    sqlx::query("ALTER TABLE templates DROP COLUMN category").execute(&e.st.pool).await.unwrap();
-    let reopened = AppState::new(clone_config(&e.st.cfg)).await.unwrap();
-    let migrated = get_template(&reopened.pool, &t.id).await.unwrap();
+    let st = &e.st;
+    let t = template(st, 1).await;
+    let (_, key) = crate::auth::create_api_key(st, "bot", ApiAccess::Full, None, None).await.unwrap();
+    sqlx::query("UPDATE templates SET sections = replace(sections, 'Recipient', 'Erste Partei')").execute(&st.pool).await.unwrap();
+    crate::activity::error(&st.pool, "server", None, "GET /api/events/calendar/old-token.ics failed: calendar unreachable").await;
+    undo_migration(st).await;
+    let st = AppState::new(clone_config(&st.cfg)).await.unwrap();
+    let migrated = get_template(&st.pool, &t.id).await.unwrap();
     assert_eq!(migrated.category, TemplateCategory::Standard);
     assert_eq!(migrated.fields, t.fields);
-    assert_eq!(migrated.sections, t.sections);
+    assert_eq!(migrated.sections[0].name, "Section 1");
+    let logged: (String, String) = sqlx::query_as("SELECT category, message FROM activity_log WHERE message LIKE '%calendar%'").fetch_one(&st.pool).await.unwrap();
+    assert_eq!(logged, ("connection".into(), "GET /api/events/calendar/. failed: calendar unreachable".into()));
+    // the bot's key works as before
+    let (base, server) = http_app(st.clone()).await;
+    let res = reqwest::Client::new().get(format!("{base}/api/v1/persons/123456")).bearer_auth(key).send().await.unwrap();
+    assert_eq!(res.status(), 404);
+    server.abort();
+
+    // reopening does not repeat the steps: a section staff name like a placeholder stays
+    sqlx::query("UPDATE templates SET sections = replace(sections, 'Section 1', 'First Party')").execute(&st.pool).await.unwrap();
+    let st = AppState::new(clone_config(&st.cfg)).await.unwrap();
+    assert_eq!(get_template(&st.pool, &t.id).await.unwrap().sections[0].name, "First Party");
+    sqlx::raw_sql("PRAGMA user_version = 999").execute(&st.pool).await.unwrap();
+    let err = AppState::new(clone_config(&st.cfg)).await.err().unwrap();
+    assert!(format!("{err:#}").contains("newer pdfsign"), "{err:#}");
+}
+
+#[tokio::test]
+async fn backups_from_before_the_schema_version_can_be_restored() {
+    let e = env().await;
+    let t = template(&e.st, 0).await;
+    undo_migration(&e.st).await;
+    let status = crate::backup::run_backup(&e.st, "test").await.unwrap();
+    assert_eq!(status.last_ok, Some(true), "{:?}", status.last_error);
+    let data_dir = e.root.join("restored");
+    crate::backup::restore(&e.st.cfg.backup_dir.join(status.last_file.unwrap()), &data_dir, None, false, false).await.unwrap();
+    let st = AppState::new(Config { data_dir, ..clone_config(&e.st.cfg) }).await.unwrap();
+    assert_eq!(get_template(&st.pool, &t.id).await.unwrap().category, TemplateCategory::Standard);
 }
 
 fn clone_config(c: &Config) -> Config {
@@ -122,8 +143,7 @@ async fn public_signing_survives_disabled_and_unavailable_events() {
         let client = reqwest::Client::new();
         let staff = login_session(st, "staff").await;
         let attendee = login_session(st, "attendee").await;
-        crate::activity::error(&st.pool, "server", None, "GET /api/events/calendar/old-token.ics failed: calendar unreachable").await;
-        crate::activity::move_connection_errors(&st.pool).await.unwrap();
+        crate::activity::error(&st.pool, "connection", None, "GET /api/events/calendar/. failed: calendar unreachable").await;
         let health = client.get(format!("{base}/api/events/health")).send().await.unwrap();
         assert_eq!(health.status().as_u16(), if enabled { 503 } else { 404 });
         assert_eq!(client.get(format!("{base}/api/admin/events")).header("cookie", &staff).send().await.unwrap().status(), 404);
@@ -147,7 +167,7 @@ async fn public_signing_survives_disabled_and_unavailable_events() {
             .json(&serde_json::json!({"name": "Signer"})).send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
         let session = response["session"].as_str().unwrap();
         let response: serde_json::Value = client.post(format!("{url}/submit")).header("x-session", session)
-            .json(&serde_json::json!({"values": {"name": "Signer"}})).send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
+            .json(&serde_json::json!({"values": {"name": "Signer"}, "pdf_sha256": t.pdf_sha256})).send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
         assert_eq!(response["status"], "completed");
         let pdf = client.get(format!("{url}/signed.pdf")).header("x-session", session)
             .send().await.unwrap().error_for_status().unwrap().bytes().await.unwrap();
@@ -208,14 +228,13 @@ async fn event_access_and_calendar_share_the_calendar_database() {
     let staff = login_session(&e.st, "staff").await;
     let admin = login_session(&e.st, "admin").await;
     let attendee = login_session(&e.st, "attendee").await;
-    let (_, signing_key) = crate::auth::create_api_key(&e.st, "signing", None).await.unwrap();
+    let (_, signing_key) = crate::auth::create_api_key(&e.st, "signing", ApiAccess::Full, None, None).await.unwrap();
     let (base, server) = http_app(e.st.clone()).await;
     let client = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).build().unwrap();
     let staff_events = format!("{base}/api/admin/events");
     let api_events = format!("{base}/api/events/v1/events");
     let credentials = format!("{staff_events}/credentials");
     assert_eq!(client.get(format!("{base}/api/events/health")).send().await.unwrap().status(), 204);
-    assert_eq!(client.get(format!("{base}/admin/events/new")).send().await.unwrap().status(), 404);
     assert_eq!(client.get(&staff_events).send().await.unwrap().status(), 404);
     assert_eq!(client.get(&api_events).bearer_auth(&signing_key).send().await.unwrap().status(), 401);
     assert_eq!(client.get(&api_events).header("cookie", &staff).send().await.unwrap().status(), 401);
@@ -393,7 +412,7 @@ async fn admin_deletion_scopes_and_permissions() {
     assert!(get_submission(&st.pool, &third.id).await.is_ok());
     assert!(st.template_pdf_path(&other.id).exists());
 
-    crate::auth::create_api_key(st, "bot", None).await.unwrap();
+    crate::auth::create_api_key(st, "bot", ApiAccess::Full, None, None).await.unwrap();
     sqlx::query("INSERT INTO settings VALUES ('test', 'data')").execute(&st.pool).await.unwrap();
     st.import.lock().unwrap().running = true;
     assert_eq!(delete("data", "admin").json(&confirm).send().await.unwrap().status(), 409);
@@ -460,7 +479,7 @@ async fn people_pages_and_group_requirements_use_person_identity() {
         let req = client.request(method, format!("{base}/{path}")).header("cookie", "pdfsign_session=test-session").json(&body);
         async move { req.send().await.unwrap().error_for_status().unwrap().json::<Value>().await.unwrap() }
     };
-    for (path, key, expected) in [("persons", "name", 106), ("submissions", "updated_at", 105)] {
+    for (path, key, expected) in [("persons", "sort_key", 106), ("submissions", "updated_at", 105)] {
         let mut cursor = String::new();
         let mut seen = std::collections::HashSet::new();
         for expected_size in [50, 50, expected - 100] {
@@ -513,7 +532,7 @@ async fn session(st: &AppState, sub: &Submission) -> String {
 
 async fn sign(st: &AppState, sub: &Submission, t: &Template, p: &Person, hash: &str, values: &[(&str, &str)]) -> AppResult<Submission> {
     let input: HashMap<String, String> = values.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
-    submit_round(st, sub, t, p, &input, SubmitContext { signer_name: &p.name, ip: "", user_agent: "test", session_hash: Some(hash) }).await
+    submit_round(st, sub, t, p, &input, SubmitContext { signer_name: &p.name, ip: "", user_agent: "test", session_hash: hash }).await
         .map(|(submission, _)| submission)
 }
 
@@ -720,7 +739,7 @@ async fn restore_is_validated_and_keeps_current_data_on_failure() {
     let h = session(st, &sub).await;
     sign(st, &sub, &t, &p, &h, &[("name", "Finn")]).await.unwrap();
     login_session(st, "admin").await;
-    crate::auth::create_api_key(st, "backup test", None).await.unwrap();
+    crate::auth::create_api_key(st, "backup test", ApiAccess::Full, None, None).await.unwrap();
     sqlx::query("INSERT INTO public_links (id, template_id, token, created_at) VALUES ('qr', ?, 'old-qr', ?)")
         .bind(&t.id).bind(now()).execute(&st.pool).await.unwrap();
 
@@ -984,7 +1003,7 @@ async fn general_links_need_the_zip_and_never_reveal_the_personal_token() {
     let r: serde_json::Value = identify_bob().await.unwrap().error_for_status().unwrap().json().await.unwrap();
     assert_eq!(r["result"], "sign");
     let form: serde_json::Value = client.post(format!("{base}/api/public/s/{}/submit", r["handle"].as_str().unwrap()))
-        .header("x-session", r["session"].as_str().unwrap()).json(&serde_json::json!({"values": {"name": "Bob Nozip"}}))
+        .header("x-session", r["session"].as_str().unwrap()).json(&serde_json::json!({"values": {"name": "Bob Nozip"}, "pdf_sha256": t.pdf_sha256}))
         .send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
     assert_eq!(form["status"], "completed");
     assert_eq!(get_submission(&st.pool, &bobs.id).await.unwrap().status, "pending");
@@ -1011,7 +1030,7 @@ async fn general_links_need_the_zip_and_never_reveal_the_personal_token() {
     // the handle is not a link: it cannot be unlocked by name
     assert_eq!(client.post(format!("{page}/unlock")).json(&serde_json::json!({"name": "Alice Example"})).send().await.unwrap().status(), 410);
     let form: serde_json::Value = client.post(format!("{page}/submit")).header("x-session", session)
-        .json(&serde_json::json!({"values": {"name": "Alice Example"}})).send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
+        .json(&serde_json::json!({"values": {"name": "Alice Example"}, "pdf_sha256": t.pdf_sha256})).send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
     assert_eq!(form["status"], "completed");
     assert_eq!(form["can_edit"], false);
     assert_eq!(get_submission(&st.pool, &personal.id).await.unwrap().status, "completed", "the open document was used");
@@ -1025,7 +1044,7 @@ async fn general_links_need_the_zip_and_never_reveal_the_personal_token() {
     assert!(!addition.to_string().contains(&personal.token));
     let continued_page = format!("{base}/api/public/s/{}", addition["handle"].as_str().unwrap());
     let continued: serde_json::Value = client.post(format!("{continued_page}/submit"))
-        .header("x-session", addition["session"].as_str().unwrap()).json(&serde_json::json!({"values": {"item1": "Helmet"}}))
+        .header("x-session", addition["session"].as_str().unwrap()).json(&serde_json::json!({"values": {"item1": "Helmet"}, "pdf_sha256": t.pdf_sha256}))
         .send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
     assert_eq!(continued["values"]["item1"]["value"], "Helmet");
     assert_eq!(continued["can_edit"], false);
@@ -1060,12 +1079,12 @@ async fn general_links_need_the_zip_and_never_reveal_the_personal_token() {
 #[tokio::test]
 async fn discord_registration_cannot_rename_a_person() {
     let e = env().await;
-    let p = upsert_discord_person(&e.st.pool, "123456789", Some("Carla Example"), Some("carla"), Some("11111")).await.unwrap();
+    let p = upsert_discord_person(&e.st.pool, "bot: test", "123456789", Some("Carla Example"), Some("carla"), Some("11111")).await.unwrap();
     assert_eq!(p.zip.as_deref(), Some("11111"));
     // the same name in another spelling is fine, the ZIP code on file stays
-    let same = upsert_discord_person(&e.st.pool, "123456789", Some("carla  EXAMPLE"), None, Some("22222")).await.unwrap();
+    let same = upsert_discord_person(&e.st.pool, "bot: test", "123456789", Some("carla  EXAMPLE"), None, Some("22222")).await.unwrap();
     assert_eq!((same.name.as_str(), same.zip.as_deref()), ("Carla Example", Some("11111")));
-    let err = upsert_discord_person(&e.st.pool, "123456789", Some("Someone Else"), None, None).await.unwrap_err();
+    let err = upsert_discord_person(&e.st.pool, "bot: test", "123456789", Some("Someone Else"), None, None).await.unwrap_err();
     assert_eq!(err.code, "already_registered");
     assert_eq!(get_person(&e.st.pool, &p.id).await.unwrap().name, "Carla Example");
     // a person renamed by staff (name and key together) is found under the new name only
@@ -1440,8 +1459,8 @@ async fn a_template_pdf_can_be_replaced_until_a_document_is_signed() {
     let send = |path: &str, sha: &serde_json::Value| client.post(format!("{base}/api/public/s/{}/{path}", sub.token))
         .header("x-session", unlocked["session"].as_str().unwrap()).json(&json!({"values": {"name": "Anna"}, "pdf_sha256": sha}));
     for path in ["preview.pdf", "submit"] {
-        let res = send(path, &json!(t.pdf_sha256)).send().await.unwrap();
-        assert_eq!(res.status(), 409, "{path}");
+        assert_eq!(send(path, &json!(t.pdf_sha256)).send().await.unwrap().status(), 409, "{path}");
+        assert_eq!(send(path, &json!(null)).send().await.unwrap().status(), 422, "{path} needs the hash of the PDF shown");
     }
     let preview = send("preview.pdf", &new["pdf_sha256"]).send().await.unwrap().bytes().await.unwrap();
     assert_eq!(crate::pdf::page_count(&preview).unwrap(), 1);
@@ -1455,5 +1474,247 @@ async fn a_template_pdf_can_be_replaced_until_a_document_is_signed() {
     let copy = duplicate_template(st, &t.id, None).await.unwrap();
     assert_eq!(replace_template_pdf(st, &copy.id, two_pages.clone()).await.unwrap().page_count, 2);
     assert_eq!(crate::backup::run_backup(st, "test").await.unwrap().last_ok, Some(true));
+    server.abort();
+}
+
+async fn log_messages(st: &AppState) -> Vec<String> {
+    sqlx::query_scalar("SELECT message FROM activity_log ORDER BY id").fetch_all(&st.pool).await.unwrap()
+}
+
+/// Sends the head of a request and one byte of its body, then nothing more.
+async fn stalled_request(base: &str, head: &str) -> tokio::net::TcpStream {
+    use tokio::io::AsyncWriteExt;
+    let mut socket = tokio::net::TcpStream::connect(base.strip_prefix("http://").unwrap()).await.unwrap();
+    socket.write_all(format!("{head} HTTP/1.1\r\nhost: x\r\ncontent-type: application/json\r\ncontent-length: 100\r\n\r\n{{").as_bytes()).await.unwrap();
+    socket
+}
+
+#[tokio::test]
+async fn slow_or_anonymous_requests_cannot_block_writes() {
+    let e = env().await;
+    let st = &e.st;
+    let admin = login_session(st, "admin").await;
+    let (base, server) = http_app(st.clone()).await;
+    let client = reqwest::Client::builder().timeout(std::time::Duration::from_secs(5)).build().unwrap();
+    let _stalled = [
+        stalled_request(&base, "POST /api/public/s/AAAA/unlock").await,
+        stalled_request(&base, "POST /api/admin/groups").await,
+    ];
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    let reset = |cookie: &str| client.delete(format!("{base}/api/admin/data")).header("cookie", cookie.to_owned())
+        .json(&serde_json::json!({"confirmation": "DELETE ALL DATA"})).send();
+    // nobody but an admin gets as far as the lock, and nothing waits for the stalled requests
+    assert_eq!(reset("").await.unwrap().status(), 401);
+    let staff = login_session(st, "staff").await;
+    assert_eq!(reset(&staff).await.unwrap().status(), 403);
+    let unlock = client.post(format!("{base}/api/public/s/unknown/unlock")).json(&serde_json::json!({"name": "A"})).send().await.unwrap();
+    assert_eq!(unlock.status(), 404);
+    // a request is refused by size before it reaches a handler
+    let large = client.post(format!("{base}/api/public/s/unknown/unlock")).body(vec![b' '; 300 * 1024]).send().await.unwrap();
+    assert_eq!(large.status(), 413);
+    // while a backup holds the lock, writes wait and reads do not
+    let paused = st.gate.write().await;
+    let write = tokio::spawn(client.post(format!("{base}/api/admin/groups")).header("cookie", &admin).json(&serde_json::json!({"name": "Crew"})).send());
+    assert_eq!(client.get(format!("{base}/api/admin/groups")).header("cookie", &admin).send().await.unwrap().text().await.unwrap(), "[]");
+    assert!(!write.is_finished());
+    drop(paused);
+    assert_eq!(write.await.unwrap().unwrap().status(), 200);
+    assert_eq!(reset(&admin).await.unwrap().status(), 200);
+    server.abort();
+}
+
+#[tokio::test]
+async fn people_are_only_joined_by_an_explicit_merge_that_keeps_their_details() {
+    let e = env().await;
+    let st = &e.st;
+    let cookie = login_session(st, "staff").await;
+    let (base, server) = http_app(st.clone()).await;
+    let client = reqwest::Client::new();
+    let post = |path: String, body: serde_json::Value| client.post(format!("{base}/api/admin/{path}")).header("cookie", &cookie).json(&body).send();
+    let a = create_person(&st.pool, "Anna Example", None, None).await.unwrap();
+    let b = upsert_discord_person(&st.pool, "bot: test", "123456789", Some("Anna Example"), None, Some("12345")).await.unwrap();
+    sqlx::query("UPDATE persons SET notes = 'from A' WHERE id = ?").bind(&a.id).execute(&st.pool).await.unwrap();
+    sqlx::query("UPDATE persons SET notes = 'from B', email = 'b@example.com' WHERE id = ?").bind(&b.id).execute(&st.pool).await.unwrap();
+
+    let res = post(format!("persons/{}/discord", a.id), serde_json::json!({"discord_id": " 123456789 "})).await.unwrap();
+    assert_eq!(res.status(), 409);
+    assert_eq!(person_by_discord(&st.pool, "123456789").await.unwrap().unwrap().id, b.id);
+    // nothing is left of a person whose Discord account is already taken
+    let res = post("persons".into(), serde_json::json!({"name": "New Person", "discord_id": "123456789"})).await.unwrap();
+    assert_eq!(res.status(), 409);
+    assert!(persons_by_name(&st.pool, "New Person").await.unwrap().is_empty());
+
+    let merged: serde_json::Value = post("persons/merge".into(), serde_json::json!({"from": b.id, "into": a.id})).await.unwrap()
+        .error_for_status().unwrap().json().await.unwrap();
+    assert_eq!((merged["email"].as_str(), merged["zip"].as_str(), merged["notes"].as_str()), (Some("b@example.com"), Some("12345"), Some("from A\nfrom B")));
+    assert_eq!(person_by_discord(&st.pool, "123456789").await.unwrap().unwrap().id, a.id);
+    // unknown records are "not found", not a server error
+    let group: serde_json::Value = post("groups".into(), serde_json::json!({"name": "Crew"})).await.unwrap().json().await.unwrap();
+    let member = |id: &str| client.put(format!("{base}/api/admin/groups/{}/members/{id}", group["id"].as_str().unwrap())).header("cookie", &cookie).send();
+    assert_eq!(member("nobody").await.unwrap().status(), 404);
+    assert_eq!(member(&a.id).await.unwrap().status(), 200);
+    server.abort();
+}
+
+#[tokio::test]
+async fn changes_by_staff_are_in_the_activity_log_without_personal_details() {
+    use reqwest::Method;
+    use serde_json::json;
+    let e = env().await;
+    let st = &e.st;
+    let cookie = login_session(st, "staff").await;
+    let (base, server) = http_app(st.clone()).await;
+    let client = reqwest::Client::new();
+    let send = async |method: Method, path: String, body: serde_json::Value| -> serde_json::Value {
+        client.request(method, format!("{base}/api/admin/{path}")).header("cookie", &cookie).json(&body)
+            .send().await.unwrap().error_for_status().unwrap().json().await.unwrap()
+    };
+    let t = template(st, 0).await;
+    let p = create_person(&st.pool, "Anna Example", None, None).await.unwrap();
+    let (sub, _) = find_or_create_submission(&st.pool, &t, &p, true, None).await.unwrap();
+    send(Method::PUT, format!("persons/{}", p.id), json!({"name": "Anna Renamed", "zip": "54321", "email": "anna@example.com"})).await;
+    send(Method::PUT, format!("persons/{}", p.id), json!({"name": "Anna Renamed", "zip": "54321", "email": "anna@example.com"})).await;
+    send(Method::POST, format!("persons/{}/discord", p.id), json!({"discord_id": "123456789"})).await;
+    send(Method::DELETE, "discord/123456789".into(), json!(null)).await;
+    send(Method::POST, format!("submissions/{}/reset-lock", sub.id), json!(null)).await;
+    let link = send(Method::POST, format!("templates/{}/links", t.id), json!({"label": "Front desk"})).await;
+    let id = link["id"].as_str().unwrap();
+    send(Method::PUT, format!("links/{id}"), json!({"active": false})).await;
+    send(Method::DELETE, format!("links/{id}"), json!(null)).await;
+    let group = send(Method::POST, "groups".into(), json!({"name": "Crew"})).await;
+    let group = group["id"].as_str().unwrap();
+    for method in [Method::PUT, Method::DELETE] {
+        send(method.clone(), format!("groups/{group}/members/{}", p.id), json!(null)).await;
+        send(method, format!("groups/{group}/requirements/{}", t.id), json!(null)).await;
+    }
+    let log = log_messages(st).await;
+    assert_eq!(log, [
+        "person Anna Renamed: renamed from Anna Example, zip code changed, e-mail changed",
+        "Discord account 123456789 linked to Anna Renamed",
+        "Discord account 123456789 unlinked from Anna Renamed",
+        "signing link unlocked for 'Equipment' of Anna Renamed",
+        "general link 'Front desk' for 'Equipment' created",
+        "general link 'Front desk' for 'Equipment' disabled",
+        "general link 'Front desk' for 'Equipment' deleted",
+        "group 'Crew' created",
+        "group 'Crew': Anna Renamed added",
+        "group 'Crew': Equipment is now required",
+        "group 'Crew': Anna Renamed removed",
+        "group 'Crew': Equipment is no longer required",
+    ]);
+    server.abort();
+}
+
+#[tokio::test]
+async fn unknown_addresses_are_not_found() {
+    let e = env().await;
+    let web = &e.st.cfg.web_dir;
+    std::fs::create_dir_all(web.join("assets")).unwrap();
+    std::fs::write(web.join("index.html"), "<!doctype html>").unwrap();
+    std::fs::write(web.join("assets/app-1.js"), "1").unwrap();
+    let (base, server) = http_app(e.st.clone()).await;
+    let client = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).build().unwrap();
+    for (path, status, kind) in [
+        ("/s/token", 200, "text/html"), ("/p/token", 200, "text/html"), ("/assets/app-1.js", 200, "text/javascript"),
+        ("/api/nope", 404, "application/json"), ("/api", 404, "application/json"), ("/api/admin/nope", 404, "application/json"),
+        ("/api/public/nope", 404, "application/json"), ("/assets/gone-2.js", 404, ""), ("/nope", 404, "text/html"),
+    ] {
+        let res = client.get(format!("{base}{path}")).send().await.unwrap();
+        assert_eq!(res.status(), status, "{path}");
+        let content_type = res.headers().get("content-type").map_or("", |v| v.to_str().unwrap()).to_owned();
+        assert!(content_type.starts_with(kind) && content_type.is_empty() == kind.is_empty(), "{path}: {content_type}");
+        if kind == "text/html" { assert_eq!(res.headers()["cache-control"], "no-cache", "{path}"); }
+    }
+    assert_eq!(client.post(format!("{base}/api/nope")).send().await.unwrap().status(), 404);
+    for path in ["/", "/admin", "/admin/", "/admin/people"] {
+        assert_eq!(client.get(format!("{base}{path}")).send().await.unwrap().status(), 303, "{path} leads to the login");
+    }
+    server.abort();
+}
+
+#[tokio::test]
+async fn api_tokens_can_be_limited_and_expire() {
+    let e = env().await;
+    let st = &e.st;
+    let t = template(st, 0).await;
+    let p = upsert_discord_person(&st.pool, "bot: test", "123456789", Some("Anna Example"), None, Some("12345")).await.unwrap();
+    let (sub, _) = find_or_create_submission(&st.pool, &t, &p, false, None).await.unwrap();
+    let (_, full) = crate::auth::create_api_key(st, "bot", ApiAccess::Full, None, None).await.unwrap();
+    let (id, limited) = crate::auth::create_api_key(st, "door", ApiAccess::Status, Some(30), None).await.unwrap();
+    assert!(crate::auth::create_api_key(st, "never", ApiAccess::Full, Some(0), None).await.is_err());
+    let (base, server) = http_app(st.clone()).await;
+    let client = reqwest::Client::new();
+    let get = |key: &str, path: &str| client.get(format!("{base}/api/v1/{path}")).bearer_auth(key).send();
+    let status = format!("persons/123456789/status?template={}", t.slug);
+    let secret = [sub.token.as_str(), "12345"];
+    let body = get(&full, &status).await.unwrap().error_for_status().unwrap().text().await.unwrap();
+    assert!(body.contains(secret[0]));
+    let body = get(&limited, &status).await.unwrap().error_for_status().unwrap().text().await.unwrap();
+    assert!(body.contains("\"pending\"") && !secret.iter().any(|s| body.contains(s)), "{body}");
+    assert_eq!(get(&limited, "templates").await.unwrap().status(), 200);
+    for path in ["persons/123456789".to_owned(), format!("submissions/{}", sub.id), format!("submissions/{}/pdf", sub.id)] {
+        assert_eq!(get(&limited, &path).await.unwrap().status(), 403, "{path}");
+        assert_eq!(get(&full, &path).await.unwrap().status(), 200, "{path}");
+    }
+    let link = client.post(format!("{base}/api/v1/links")).bearer_auth(&limited)
+        .json(&serde_json::json!({"template": t.slug, "discord_id": "123456789"})).send().await.unwrap();
+    assert_eq!(link.status(), 403);
+    sqlx::query("UPDATE api_keys SET expires_at = '2020-01-01T00:00:00Z' WHERE id = ?").bind(id).execute(&st.pool).await.unwrap();
+    assert_eq!(get(&limited, &status).await.unwrap().status(), 401);
+    server.abort();
+}
+
+#[tokio::test]
+async fn failed_template_creation_leaves_no_file() {
+    let e = env().await;
+    sqlx::raw_sql("CREATE TRIGGER refuse BEFORE INSERT ON templates BEGIN SELECT RAISE(ABORT, 'no'); END").execute(&e.st.pool).await.unwrap();
+    assert!(create_template(&e.st, "Waiver", &crate::pdf::tests::blank_pdf(), vec![], vec![], None).await.is_err());
+    assert_eq!(std::fs::read_dir(e.st.cfg.data_dir.join("templates")).unwrap().count(), 0);
+}
+
+#[tokio::test]
+async fn people_can_be_paged_in_every_order() {
+    let e = env().await;
+    let st = &e.st;
+    let t = template(st, 0).await;
+    // name, Discord username, documents
+    for (i, (name, discord, documents)) in [
+        ("Zoe Ast", Some("anton"), 0), ("Ärne Bo", None, 2), ("Bert Cy", Some("Zeppelin"), 1), ("arne bo", Some("berta"), 1), ("Dora Ek", None, 0),
+    ].into_iter().enumerate() {
+        let p = match discord {
+            Some(d) => upsert_discord_person(&st.pool, "bot: test", &format!("10000{i}"), Some(name), Some(d), None).await.unwrap(),
+            None => create_person(&st.pool, name, None, None).await.unwrap(),
+        };
+        for _ in 0..documents { find_or_create_submission(&st.pool, &t, &p, true, None).await.unwrap(); }
+    }
+    let cookie = login_session(st, "staff").await;
+    let (base, server) = http_app(st.clone()).await;
+    let client = reqwest::Client::new();
+    for (query, expected) in [
+        ("sort=name", ["Ärne Bo|arne bo", "arne bo|Ärne Bo", "Bert Cy", "Dora Ek", "Zoe Ast"]),
+        ("sort=name&desc=true", ["Zoe Ast", "Dora Ek", "Bert Cy", "Ärne Bo|arne bo", "arne bo|Ärne Bo"]),
+        ("sort=discord", ["Zoe Ast", "arne bo", "Bert Cy", "Ärne Bo|Dora Ek", "Dora Ek|Ärne Bo"]),
+        ("sort=discord&desc=true", ["Bert Cy", "arne bo", "Zoe Ast", "Ärne Bo|Dora Ek", "Dora Ek|Ärne Bo"]),
+        ("sort=documents", ["Dora Ek", "Zoe Ast", "arne bo", "Bert Cy", "Ärne Bo"]),
+        ("sort=documents&desc=true", ["Ärne Bo", "arne bo", "Bert Cy", "Dora Ek", "Zoe Ast"]),
+    ] {
+        let mut names = Vec::new();
+        let mut cursor: Vec<(&str, String)> = vec![];
+        loop {
+            let page: Vec<serde_json::Value> = client.get(format!("{base}/api/admin/persons?limit=2&{query}")).query(&cursor).header("cookie", &cookie)
+                .send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
+            for p in &page {
+                let name = p["name"].as_str().unwrap().to_owned();
+                assert_eq!(p["same_name"], name.ends_with("ne bo") || name.ends_with("ne Bo"), "{name}");
+                names.push(name);
+            }
+            let Some(last) = page.last() else { break };
+            cursor = vec![("after_key", last["sort_key"].as_str().unwrap().into()), ("after_id", last["id"].as_str().unwrap().into())];
+        }
+        assert_eq!(names.len(), 5, "{query}: {names:?}");
+        for (name, allowed) in names.iter().zip(expected) {
+            assert!(allowed.split('|').any(|a| a == name), "{query}: {names:?}");
+        }
+    }
     server.abort();
 }

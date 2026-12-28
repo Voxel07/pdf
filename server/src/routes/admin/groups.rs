@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sqlx::FromRow;
 
+use crate::activity;
 use crate::auth::Staff;
 use crate::state::AppState;
 use crate::util::{new_id, AppError, AppResult};
@@ -32,38 +33,54 @@ struct GroupName {
     name: String,
 }
 
-async fn create(_: Staff, State(st): State<AppState>, Json(req): Json<GroupName>) -> AppResult<Json<Group>> {
+async fn create(Staff(u): Staff, State(st): State<AppState>, Json(req): Json<GroupName>) -> AppResult<Json<Group>> {
     let name = req.name.trim();
     if name.is_empty() || name.chars().count() > 100 {
         return Err(AppError::bad_request("Enter a group name of 1 to 100 characters"));
     }
-    let group = sqlx::query_as("INSERT INTO person_groups (id, name) VALUES (?, ?) ON CONFLICT(name) DO NOTHING RETURNING id, name")
+    let group: Group = sqlx::query_as("INSERT INTO person_groups (id, name) VALUES (?, ?) ON CONFLICT(name) DO NOTHING RETURNING id, name")
         .bind(new_id()).bind(name).fetch_optional(&st.pool).await?
         .ok_or_else(|| AppError::conflict("duplicate_group", "A group with this name already exists"))?;
+    activity::info(&st.pool, "person", Some(&u.username), format!("group '{}' created", group.name)).await;
     Ok(Json(group))
 }
 
-async fn add_member(_: Staff, State(st): State<AppState>, Path((group, person)): Path<(String, String)>) -> AppResult<Json<Value>> {
+/// Logs a change to a group, naming the group and the person or template by `name_query`.
+async fn log_change(st: &AppState, actor: &str, group: &str, name_query: &'static str, id: &str, change: &str) -> AppResult<()> {
+    let group: String = sqlx::query_scalar("SELECT name FROM person_groups WHERE id = ?").bind(group).fetch_one(&st.pool).await?;
+    let name: String = sqlx::query_scalar(name_query).bind(id).fetch_one(&st.pool).await?;
+    activity::info(&st.pool, "person", Some(actor), format!("group '{group}': {name} {change}")).await;
+    Ok(())
+}
+
+const PERSON_NAME: &str = "SELECT name FROM persons WHERE id = ?";
+const TEMPLATE_NAME: &str = "SELECT name FROM templates WHERE id = ?";
+
+async fn add_member(Staff(u): Staff, State(st): State<AppState>, Path((group, person)): Path<(String, String)>) -> AppResult<Json<Value>> {
     sqlx::query("INSERT INTO group_members (group_id, person_id) VALUES (?, ?) ON CONFLICT DO NOTHING")
-        .bind(group).bind(person).execute(&st.pool).await?;
+        .bind(&group).bind(&person).execute(&st.pool).await?;
+    log_change(&st, &u.username, &group, PERSON_NAME, &person, "added").await?;
     Ok(Json(json!({ "ok": true })))
 }
 
-async fn remove_member(_: Staff, State(st): State<AppState>, Path((group, person)): Path<(String, String)>) -> AppResult<Json<Value>> {
+async fn remove_member(Staff(u): Staff, State(st): State<AppState>, Path((group, person)): Path<(String, String)>) -> AppResult<Json<Value>> {
     sqlx::query("DELETE FROM group_members WHERE group_id = ? AND person_id = ?")
-        .bind(group).bind(person).execute(&st.pool).await?;
+        .bind(&group).bind(&person).execute(&st.pool).await?;
+    log_change(&st, &u.username, &group, PERSON_NAME, &person, "removed").await?;
     Ok(Json(json!({ "ok": true })))
 }
 
-async fn require(_: Staff, State(st): State<AppState>, Path((group, template)): Path<(String, String)>) -> AppResult<Json<Value>> {
+async fn require(Staff(u): Staff, State(st): State<AppState>, Path((group, template)): Path<(String, String)>) -> AppResult<Json<Value>> {
     sqlx::query("INSERT INTO group_requirements (group_id, template_id) VALUES (?, ?) ON CONFLICT DO NOTHING")
-        .bind(group).bind(template).execute(&st.pool).await?;
+        .bind(&group).bind(&template).execute(&st.pool).await?;
+    log_change(&st, &u.username, &group, TEMPLATE_NAME, &template, "is now required").await?;
     Ok(Json(json!({ "ok": true })))
 }
 
-async fn unrequire(_: Staff, State(st): State<AppState>, Path((group, template)): Path<(String, String)>) -> AppResult<Json<Value>> {
+async fn unrequire(Staff(u): Staff, State(st): State<AppState>, Path((group, template)): Path<(String, String)>) -> AppResult<Json<Value>> {
     sqlx::query("DELETE FROM group_requirements WHERE group_id = ? AND template_id = ?")
-        .bind(group).bind(template).execute(&st.pool).await?;
+        .bind(&group).bind(&template).execute(&st.pool).await?;
+    log_change(&st, &u.username, &group, TEMPLATE_NAME, &template, "is no longer required").await?;
     Ok(Json(json!({ "ok": true })))
 }
 

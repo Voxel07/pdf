@@ -1,6 +1,7 @@
 mod activity;
 mod auth;
 mod backup;
+mod db;
 mod docuseal;
 mod events;
 mod export_job;
@@ -19,13 +20,14 @@ use std::path::PathBuf;
 
 use anyhow::Result;
 use axum::response::Redirect;
-use axum::routing::get;
+use axum::routing::{any, get};
 use axum::Router;
 use clap::{Parser, Subcommand};
 use tower_http::services::{ServeDir, ServeFile};
 use tower_http::trace::TraceLayer;
 
 use crate::state::{AppState, Config};
+use crate::util::AppError;
 
 #[derive(Parser)]
 #[command(name = "pdfsign", about = "Self-hosted PDF signing service")]
@@ -99,7 +101,15 @@ enum Cmd {
         template: Option<String>,
     },
     /// Create an API key for a bot / integration.
-    CreateApiKey { name: String },
+    CreateApiKey {
+        name: String,
+        /// Only allow looking up whether someone has a valid document.
+        #[arg(long)]
+        status_only: bool,
+        /// Stop accepting the key after this many days.
+        #[arg(long)]
+        expires_days: Option<i64>,
+    },
     /// Create a backup now (same as the button in the UI).
     ///
     /// This runs in its own process and does not pause a running server: the database copy
@@ -213,8 +223,9 @@ async fn main() -> Result<()> {
             Ok(())
         }
         Cmd::Restore { .. } => unreachable!(),
-        Cmd::CreateApiKey { name } => {
-            let (_, key) = auth::create_api_key(&state, &name, Some("cli")).await.map_err(|e| anyhow::anyhow!(e.message))?;
+        Cmd::CreateApiKey { name, status_only, expires_days } => {
+            let access = if status_only { auth::ApiAccess::Status } else { auth::ApiAccess::Full };
+            let (_, key) = auth::create_api_key(&state, &name, access, expires_days, Some("cli")).await.map_err(|e| anyhow::anyhow!(e.message))?;
             println!("{key}");
             Ok(())
         }
@@ -227,19 +238,28 @@ pub fn version() -> String {
 }
 
 fn app_router(state: AppState) -> Router {
-    let index = state.cfg.web_dir.join("index.html");
     // Static assets and the public signing pages (/s/<token>, /p/<token>) are served without
-    // login; /admin is guarded.
-    let spa = ServeDir::new(&state.cfg.web_dir).fallback(ServeFile::new(index));
+    // login; /admin is guarded. Any other address answers 404, with the page for browsers.
+    let index = || ServeFile::new(state.cfg.web_dir.join("index.html"));
+    let files = ServeDir::new(&state.cfg.web_dir).append_index_html_on_directories(false).not_found_service(index());
+    let assets = ServeDir::new(state.cfg.web_dir.join("assets"));
+    let no_endpoint = any(|| async { AppError::not_found("unknown API endpoint") });
     let app = Router::new()
         .route("/", get(|| async { Redirect::to("/admin") }))
         .route("/admin", get(auth::guard_admin_page))
+        .route("/admin/", get(auth::guard_admin_page))
         .route("/admin/{*rest}", get(auth::guard_admin_page))
         .route("/healthz", get(|| async { "ok" }))
         .nest("/auth", auth::router())
         .nest("/api/admin", routes::admin::router())
         .nest("/api/v1", routes::api::router())
-        .nest("/api/public", routes::public::router());
+        .nest("/api/public", routes::public::router())
+        .route("/api", no_endpoint.clone())
+        .route("/api/", no_endpoint.clone())
+        .route("/api/{*rest}", no_endpoint)
+        .route_service("/s/{*rest}", index())
+        .route_service("/p/{*rest}", index())
+        .nest_service("/assets", assets);
     // the event routes share every layer below (body limit, write gate, error log, headers)
     let app = if state.cfg.events_enabled {
         app.merge(events::router(&state))
@@ -247,7 +267,7 @@ fn app_router(state: AppState) -> Router {
         app.merge(events::disabled_router())
     };
     let app = app
-        .fallback_service(spa)
+        .fallback_service(files)
         .layer(axum::middleware::from_fn_with_state(state.clone(), backup::write_gate))
         .layer(axum::middleware::from_fn_with_state(state.clone(), activity::record_errors))
         .layer(axum::middleware::from_fn_with_state(state.clone(), security::same_origin))

@@ -120,7 +120,7 @@ pub struct Template {
     pub updated_at: String,
 }
 
-/// DocuSeal's placeholder names for signer roles, in order. Imports store them as section names.
+/// DocuSeal's placeholder names for signer roles, in order. Imports use the roles as section names.
 const DOCUSEAL_PARTIES: [[&str; 10]; 2] = [
     ["First Party", "Second Party", "Third Party", "Fourth Party", "Fifth Party",
         "Sixth Party", "Seventh Party", "Eighth Party", "Ninth Party", "Tenth Party"],
@@ -128,16 +128,18 @@ const DOCUSEAL_PARTIES: [[&str; 10]; 2] = [
         "Sechste Partei", "Siebte Partei", "Achte Partei", "Neunte Partei", "Zehnte Partei"],
 ];
 
-/// Replaces DocuSeal's placeholders with this app's own default names. Done when a template is
-/// loaded, so that templates imported earlier, including signed ones, lose them as well.
-fn drop_docuseal_parties(sections: &mut [Section]) {
+/// Replaces DocuSeal's placeholders with this app's own default names. Returns whether there were any.
+pub fn rename_docuseal_parties(sections: &mut [Section]) -> bool {
     let single = sections.len() == 1;
+    let mut renamed = false;
     for s in sections {
         let party = DOCUSEAL_PARTIES.iter().find_map(|names| names.iter().position(|n| *n == s.name.trim()));
         if let Some(i) = party {
             s.name = if single { "Main".into() } else { format!("Section {}", i + 1) };
+            renamed = true;
         }
     }
+    renamed
 }
 
 impl From<TemplateRow> for Template {
@@ -146,7 +148,6 @@ impl From<TemplateRow> for Template {
         if sections.is_empty() {
             sections.push(Section { id: 0, name: "Main".into(), required: true });
         }
-        drop_docuseal_parties(&mut sections);
         Template {
             id: r.id,
             slug: r.slug,
@@ -238,7 +239,7 @@ mod tests {
     fn renamed(names: &[&str]) -> Vec<String> {
         let mut sections: Vec<Section> = names.iter().enumerate()
             .map(|(i, n)| Section { id: i as u32, name: n.to_string(), required: true }).collect();
-        drop_docuseal_parties(&mut sections);
+        rename_docuseal_parties(&mut sections);
         sections.into_iter().map(|s| s.name).collect()
     }
 

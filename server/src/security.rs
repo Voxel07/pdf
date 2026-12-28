@@ -32,6 +32,8 @@ pub async fn headers(State(st): State<AppState>, req: Request, next: Next) -> Re
     }
     let html = h.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).is_some_and(|v| v.starts_with("text/html"));
     if html {
+        // the page names the current script files, so an old copy breaks after an update
+        h.entry(header::CACHE_CONTROL).or_insert(HeaderValue::from_static("no-cache"));
         h.insert(header::CONTENT_SECURITY_POLICY, HeaderValue::from_static(CSP));
     }
     h.insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));

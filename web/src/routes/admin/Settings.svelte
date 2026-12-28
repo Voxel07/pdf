@@ -1,12 +1,14 @@
 <script lang="ts">
-  import { admin, copy, fmtDateTime } from '../../lib/api';
+  import { admin, copy, fmtDate, fmtDateTime, type ApiKey } from '../../lib/api';
   import { session, isAdmin } from '../../lib/session.svelte';
   import ExportPanel from './ExportPanel.svelte';
   import { attempt, errorText, toast, toastError } from '../../lib/toast.svelte';
 
-  let keys = $state<any[]>([]);
+  let keys = $state<ApiKey[]>([]);
   let users = $state<any[]>([]);
   let keyName = $state('discord-bot');
+  let keyAccess = $state<ApiKey['access']>('full');
+  let keyDays = $state('');
   let newKey = $state('');
   let confirmation = $state('');
   let resetting = $state(false);
@@ -58,7 +60,7 @@
   async function create(e: SubmitEvent) {
     e.preventDefault();
     await attempt(async () => {
-      newKey = (await admin.post('/api-keys', { name: keyName })).key;
+      newKey = (await admin.post('/api-keys', { name: keyName, access: keyAccess, expires_days: keyDays ? +keyDays : null })).key;
       await load();
     }, 'Token created');
   }
@@ -71,9 +73,20 @@
     <h2>API tokens</h2>
     <p class="muted">Bots and integrations authenticate with <code>Authorization: Bearer &lt;token&gt;</code> against <code>{session.publicUrl}/api/v1</code>. Tokens are stored hashed and shown only once.</p>
     <form class="row" onsubmit={create}>
-      <input class="grow" style="flex:1;width:auto" bind:value={keyName} placeholder="Token name" required />
+      <input class="grow" style="flex:1;width:auto" bind:value={keyName} placeholder="Token name" aria-label="Token name" required />
+      <select bind:value={keyAccess} style="width:auto" aria-label="Access">
+        <option value="full">Full access</option>
+        <option value="status">Document status only</option>
+      </select>
+      <select bind:value={keyDays} style="width:auto" aria-label="Expiry">
+        <option value="">Never expires</option>
+        <option value="30">Expires in 30 days</option>
+        <option value="90">Expires in 90 days</option>
+        <option value="365">Expires in 1 year</option>
+      </select>
       <button class="primary" type="submit">Generate token</button>
     </form>
+    <p class="small muted" style="margin-top:8px">The Discord bot needs full access: it can read people, signing links and signed documents. <b>Document status only</b> can look up whether a Discord account has a valid document, and nothing else.</p>
     {#if newKey}
       <div class="success">New token (shown only once): <code>{newKey}</code> <button class="small" onclick={() => copy(newKey, 'Token')}>Copy</button></div>
     {/if}
@@ -81,13 +94,14 @@
     <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
     <div class="table-scroll" role="region" aria-label="API tokens table" tabindex="0">
       <table style="margin-top:10px">
-        <thead><tr><th>Name</th><th>Created by</th><th>Created</th><th>Last used</th><th></th></tr></thead>
+        <thead><tr><th>Name</th><th>Access</th><th>Created by</th><th>Created</th><th>Last used</th><th>Expires</th><th></th></tr></thead>
         <tbody>
           {#each keys as k (k.id)}
-            <tr><td>{k.name}</td><td data-label="Created by">{k.created_by ?? '—'}</td><td data-label="Created">{fmtDateTime(k.created_at)}</td><td data-label="Last used">{fmtDateTime(k.last_used_at)}</td>
+            <tr><td>{k.name}</td><td data-label="Access">{k.access === 'full' ? 'Full' : 'Status only'}</td><td data-label="Created by">{k.created_by ?? '—'}</td><td data-label="Created">{fmtDateTime(k.created_at)}</td><td data-label="Last used">{fmtDateTime(k.last_used_at)}</td>
+              <td data-label="Expires">{#if k.expires_at && new Date(k.expires_at) <= new Date()}<span class="badge expired">expired</span>{:else}{k.expires_at ? fmtDate(k.expires_at) : 'never'}{/if}</td>
               <td style="text-align:right"><button class="small danger" onclick={async () => { if (confirm('Revoke this token?') && (await attempt(() => admin.del(`/api-keys/${k.id}`), 'Token revoked'))) await load(); }}>Revoke</button></td></tr>
           {:else}
-            <tr><td colspan="5" class="muted">No tokens yet.</td></tr>
+            <tr><td colspan="7" class="muted">No tokens yet.</td></tr>
           {/each}
         </tbody>
       </table>

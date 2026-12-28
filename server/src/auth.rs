@@ -29,6 +29,9 @@ pub const SESSION_COOKIE: &str = "pdfsign_session";
 const STATE_COOKIE: &str = "pdfsign_oidc_state";
 const SESSION_MINUTES: i64 = 15;
 
+/// When the provider's signing keys were fetched, and the keys.
+type CachedKeys = (std::time::Instant, Vec<Value>);
+
 #[derive(Debug, Clone)]
 pub struct OidcConfig {
     pub issuer: String,
@@ -39,7 +42,7 @@ pub struct OidcConfig {
     pub staff_group: String,
     pub discovery: OnceCell<Discovery>,
     /// The provider's signing keys and when they were fetched.
-    pub jwks: std::sync::Arc<std::sync::Mutex<Option<(std::time::Instant, Vec<Value>)>>>,
+    pub jwks: std::sync::Arc<std::sync::Mutex<Option<CachedKeys>>>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -187,10 +190,10 @@ pub async fn revoke_user_sessions(state: &AppState, user_id: &str) -> AppResult<
     Ok(count)
 }
 
-/// Any logged-in user with the `staff` or `admin` role.
-pub struct SessionUser(pub User);
+/// Signing staff and admins.
+pub struct Staff(pub User);
 
-impl FromRequestParts<AppState> for SessionUser {
+impl FromRequestParts<AppState> for Staff {
     type Rejection = AppError;
     async fn from_request_parts(parts: &mut Parts, state: &AppState) -> Result<Self, Self::Rejection> {
         match session_user(state, &parts.headers).await? {
@@ -200,18 +203,8 @@ impl FromRequestParts<AppState> for SessionUser {
     }
 }
 
-/// Signing staff and admins.
-pub struct Staff(pub User);
-
-impl FromRequestParts<AppState> for Staff {
-    type Rejection = AppError;
-    async fn from_request_parts(parts: &mut Parts, state: &AppState) -> Result<Self, Self::Rejection> {
-        let SessionUser(user) = SessionUser::from_request_parts(parts, state).await?;
-        if !user.is_staff() {
-            return Err(AppError::new(StatusCode::FORBIDDEN, "forbidden", "staff role required"));
-        }
-        Ok(Self(user))
-    }
+pub fn admin_required() -> AppError {
+    AppError::new(StatusCode::FORBIDDEN, "forbidden", "admin role required")
 }
 
 /// Logged-in user with the `admin` role.
@@ -222,50 +215,137 @@ impl FromRequestParts<AppState> for AdminUser {
     async fn from_request_parts(parts: &mut Parts, state: &AppState) -> Result<Self, Self::Rejection> {
         let Staff(u) = Staff::from_request_parts(parts, state).await?;
         if !u.is_admin() {
-            return Err(AppError::new(StatusCode::FORBIDDEN, "forbidden", "admin role required"));
+            return Err(admin_required());
         }
         Ok(AdminUser(u))
     }
 }
 
-/// Integration API (bots): an API key created in the admin UI.
+/// What an API key may do.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, sqlx::Type)]
+#[serde(rename_all = "lowercase")]
+#[sqlx(rename_all = "lowercase")]
+pub enum ApiAccess {
+    /// Everything under `/api/v1`: people, signing links and signed documents.
+    Full,
+    /// Only whether someone has a valid document: no links, contact details or documents.
+    Status,
+}
+
+/// Integration API (bots): an API key with full access.
 pub struct ApiClient {
     pub key_name: String,
+}
+
+/// Any valid API key, for the endpoints open to [`ApiAccess::Status`].
+pub struct AnyApiClient(pub ApiAccess);
+
+impl ApiClient {
+    /// Name in the activity log.
+    pub fn actor(&self) -> String {
+        format!("bot: {}", self.key_name)
+    }
 }
 
 impl FromRequestParts<AppState> for ApiClient {
     type Rejection = AppError;
     async fn from_request_parts(parts: &mut Parts, state: &AppState) -> Result<Self, Self::Rejection> {
-        let token = parts
-            .headers
-            .get(header::AUTHORIZATION)
-            .and_then(|h| h.to_str().ok())
-            .and_then(|h| h.strip_prefix("Bearer ").or_else(|| h.strip_prefix("bearer ")))
-            .map(|s| s.trim().to_string())
-            .ok_or_else(AppError::unauthorized)?;
-        let row: Option<(String, String, Option<String>)> = sqlx::query_as("SELECT id, name, last_used_at FROM api_keys WHERE key_hash = ?")
-            .bind(sha256_hex(token.as_bytes()))
-            .fetch_optional(&state.pool)
-            .await?;
-        let Some((id, name, last_used)) = row else { return Err(AppError::unauthorized()) };
-        // a write per bot request would queue behind SQLite's single writer; minutes are enough
-        if last_used.as_deref().and_then(parse_ts).is_none_or(|t| Utc::now() - t > Duration::minutes(5)) {
-            let _ = sqlx::query("UPDATE api_keys SET last_used_at = ? WHERE id = ?").bind(now()).bind(id).execute(&state.pool).await;
+        let (key_name, access) = api_key(&parts.headers, state).await?;
+        if access != ApiAccess::Full {
+            return Err(AppError::new(StatusCode::FORBIDDEN, "forbidden", "this API token may only look up the document status"));
         }
-        Ok(ApiClient { key_name: name })
+        Ok(ApiClient { key_name })
     }
 }
 
-pub async fn create_api_key(state: &AppState, name: &str, created_by: Option<&str>) -> AppResult<(String, String)> {
+impl FromRequestParts<AppState> for AnyApiClient {
+    type Rejection = AppError;
+    async fn from_request_parts(parts: &mut Parts, state: &AppState) -> Result<Self, Self::Rejection> {
+        Ok(Self(api_key(&parts.headers, state).await?.1))
+    }
+}
+
+#[derive(sqlx::FromRow)]
+struct StoredKey {
+    id: String,
+    name: String,
+    access: ApiAccess,
+    last_used_at: Option<String>,
+    expires_at: Option<String>,
+}
+
+/// Name and access of the unexpired key in the `Authorization` header.
+async fn api_key(headers: &HeaderMap, state: &AppState) -> AppResult<(String, ApiAccess)> {
+    let token = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|h| h.to_str().ok())
+        .and_then(|h| h.strip_prefix("Bearer ").or_else(|| h.strip_prefix("bearer ")))
+        .map(|s| s.trim().to_string())
+        .ok_or_else(AppError::unauthorized)?;
+    let row: Option<StoredKey> = sqlx::query_as("SELECT id, name, access, last_used_at, expires_at FROM api_keys WHERE key_hash = ?")
+        .bind(sha256_hex(token.as_bytes()))
+        .fetch_optional(&state.pool)
+        .await?;
+    let Some(StoredKey { id, name, access, last_used_at: last_used, expires_at: expires }) = row else { return Err(AppError::unauthorized()) };
+    if expires.is_some_and(|e| parse_ts(&e).is_none_or(|e| e <= Utc::now())) {
+        return Err(AppError::new(StatusCode::UNAUTHORIZED, "token_expired", "this API token has expired"));
+    }
+    // a write per bot request would queue behind SQLite's single writer; minutes are enough
+    if last_used.as_deref().and_then(parse_ts).is_none_or(|t| Utc::now() - t > Duration::minutes(5)) {
+        let _ = sqlx::query("UPDATE api_keys SET last_used_at = ? WHERE id = ?").bind(now()).bind(id).execute(&state.pool).await;
+    }
+    Ok((name, access))
+}
+
+/// An API key as shown to admins.
+#[derive(sqlx::FromRow, Serialize)]
+pub struct ApiKey {
+    id: String,
+    name: String,
+    access: ApiAccess,
+    created_by: Option<String>,
+    created_at: String,
+    last_used_at: Option<String>,
+    expires_at: Option<String>,
+}
+
+pub async fn list_api_keys(state: &AppState) -> AppResult<Vec<ApiKey>> {
+    Ok(sqlx::query_as(
+        "SELECT k.id, k.name, k.access, COALESCE(u.username, k.created_by) AS created_by, k.created_at, k.last_used_at, k.expires_at
+         FROM api_keys k LEFT JOIN users u ON u.id = k.created_by ORDER BY k.created_at",
+    )
+    .fetch_all(&state.pool)
+    .await?)
+}
+
+/// Deletes a key and returns its name.
+pub async fn delete_api_key(state: &AppState, id: &str) -> AppResult<String> {
+    Ok(sqlx::query_scalar("DELETE FROM api_keys WHERE id = ? RETURNING name").bind(id).fetch_one(&state.pool).await?)
+}
+
+pub async fn list_users(state: &AppState) -> AppResult<Vec<User>> {
+    Ok(sqlx::query_as("SELECT * FROM users ORDER BY last_login_at DESC").fetch_all(&state.pool).await?)
+}
+
+/// Returns the id and the key itself, which is stored only as a hash.
+pub async fn create_api_key(
+    state: &AppState, name: &str, access: ApiAccess, expires_days: Option<i64>, created_by: Option<&str>,
+) -> AppResult<(String, String)> {
     if name.trim().is_empty() {
         return Err(AppError::bad_request("name required"));
     }
+    if expires_days.is_some_and(|d| !(1..=3650).contains(&d)) {
+        return Err(AppError::bad_request("a token can expire after 1 to 3650 days"));
+    }
+    let expires_at = expires_days.map(|d| (Utc::now() + Duration::days(d)).to_rfc3339());
     let key = format!("pdfs_{}", random_token(40));
     let id = new_id();
-    sqlx::query("INSERT INTO api_keys (id, name, key_hash, created_by, created_at) VALUES (?, ?, ?, ?, ?)")
+    sqlx::query("INSERT INTO api_keys (id, name, key_hash, access, expires_at, created_by, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)")
         .bind(&id)
         .bind(name.trim())
         .bind(sha256_hex(key.as_bytes()))
+        .bind(access)
+        .bind(expires_at)
         .bind(created_by)
         .bind(now())
         .execute(&state.pool)
@@ -590,17 +670,11 @@ async fn logout(State(st): State<AppState>, headers: HeaderMap) -> AppResult<Res
 
 /// Serves the SPA for `/admin/*` only to logged-in users; everyone else is sent to the login.
 pub async fn guard_admin_page(State(st): State<AppState>, headers: HeaderMap, uri: axum::http::Uri) -> AppResult<Response> {
-    if uri.path() == "/admin/events" || uri.path().starts_with("/admin/events/") {
-        return Ok(error_page(StatusCode::NOT_FOUND, "Page not found", "Events are managed in the calendar app."));
-    }
-    let Some(user) = session_user(&st, &headers).await? else {
+    if session_user(&st, &headers).await?.is_none() {
         let next = uri.path_and_query().map(|p| p.as_str()).unwrap_or("/admin");
         let mut url = reqwest::Url::parse("http://x/auth/login").unwrap();
         url.query_pairs_mut().append_pair("next", next);
         return Ok(Redirect::to(&format!("/auth/login?{}", url.query().unwrap_or(""))).into_response());
-    };
-    if !user.is_staff() {
-        return Ok(error_page(StatusCode::FORBIDDEN, "No access", "This page requires signing staff access."));
     }
     let index = tokio::fs::read(st.cfg.web_dir.join("index.html")).await?;
     Ok(([(header::CONTENT_TYPE, "text/html; charset=utf-8"), (header::CACHE_CONTROL, "no-store")], index).into_response())

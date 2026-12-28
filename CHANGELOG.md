@@ -7,6 +7,42 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.3] - 28.12.2026
+
+### Added
+
+- API tokens can be limited to **Document status only** and can expire. Such a token can look up whether a Discord account has a valid document, and nothing else. On the command line: `pdfsign create-api-key <name> --status-only --expires-days 90`.
+- The activity log records registrations through Discord and QR codes, linked Discord accounts, merged and changed people, and further staff actions. Personal details such as zip codes are left out.
+- **People** can be searched by zip code. The list loads page by page, so it stays fast with many people.
+
+### Changed
+
+- **Merge this person into…** is a search that shows zip code, e-mail, Discord accounts and number of documents, so people with the same name can be told apart. The merged person takes over a missing e-mail address and zip code, and the notes of both are kept.
+- Adding a Discord account that belongs to someone else is refused with `409 discord_taken`. Before, the account was silently moved. Merge the two people, or unlink the account first.
+- Unknown addresses answer with 404 instead of the start page, and unknown API addresses with a JSON error.
+- The database carries a version number and is upgraded in one step at startup.
+
+### Removed
+
+- `GET /api/admin/persons/{id}` and the placeholder answers for event routes that moved to the calendar earlier.
+
+### Fixed
+
+- **Print poster** opens the print dialog again.
+- Creating a template, registering a person and linking accounts happen completely or not at all. A failed upload leaves no PDF behind.
+
+### Security
+
+- An unfinished or slow request can no longer hold up signing for everyone, and requests without a login no longer reach the lock that deleting data and backups use. Uploads have a size and time limit: 16 MB for signing, 64 MB for admin pages.
+- QR signing addresses (`qr-…`) no longer appear in the error log.
+
+### Upgrade notes
+
+- Make a backup first. The database is upgraded at the first start, and older versions must not be used with it afterwards. Backups from 0.0.4 up to 0.1.2 can still be restored.
+- Existing API tokens keep full access and do not expire.
+- Signing pages that are open during the upgrade may have to be reloaded.
+- Custom clients of the public signing API must send `pdf_sha256` with `submit` and `preview.pdf`. Clients that create API tokens through `/api/admin/api-keys` must send `access` (`full` or `status`), and the ones that page through `/api/admin/persons` continue with the `sort_key` of the last entry as `after_key`.
+
 ## [0.1.2] - 28.12.2026
 
 

@@ -1,11 +1,12 @@
 <script lang="ts">
   import { onDestroy, tick } from 'svelte';
-  import { request, ApiError, CHECKED, downloadBlob, type Field, type Section, fmtDate, fmtDateTime } from '../lib/api';
-  import DateInput from '../lib/DateInput.svelte';
-  import { dotDate, textToIso, isoToText } from '../lib/datetime';
+  import { request, ApiError, downloadBlob, type Field, type Section, fmtDate, fmtDateTime } from '../lib/api';
+  import { textToIso, isoToText } from '../lib/datetime';
   import { openPdf, openPdfBlob, type PdfDoc } from '../lib/pdf';
   import PdfPreview from '../lib/PdfPreview.svelte';
   import PdfViewer from '../lib/PdfViewer.svelte';
+  import PdfFields from './PdfFields.svelte';
+  import SectionForm from './SectionForm.svelte';
   import SignaturePad from '../lib/SignaturePad.svelte';
   import { navigate } from '../lib/router.svelte';
   import { signerPrefill } from '../lib/signer-prefill';
@@ -62,10 +63,6 @@
   let submitError = $state('');
   let justSubmitted = $state(false);
 
-  function localToday() {
-    const now = new Date();
-    return `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
-  }
   let formPanel = $state<HTMLElement>();
   let confirmation = $state<HTMLDivElement>();
   let submitCard = $state<HTMLDivElement>();
@@ -180,19 +177,6 @@
   const fieldsOf = (sid: number) => (form?.template.fields ?? []).filter((f) => f.section === sid);
   const canFill = (f: Field) => !!form?.can_edit && !form.sections[f.section]?.done && !f.autofill;
   const isEditable = (f: Field) => canFill(f) && !!active[f.section];
-
-  function autofillPreview(f: Field) {
-    if (f.autofill === 'person_name') return form?.person_name ?? '';
-    if (f.autofill === 'today') return displayDate(localToday(), f.format);
-    if (f.autofill === 'discord_id') return 'Discord ID';
-    return '';
-  }
-
-  function displayDate(iso: string, fmt?: string) {
-    const [y, m, d] = iso.split('-');
-    if (!y || !m || !d) return iso;
-    return (fmt ?? 'DD.MM.YYYY').replace('YYYY', y).replace('MM', m).replace('DD', d);
-  }
 
   function focusField(f: Field) {
     if (!canFill(f)) return;
@@ -386,16 +370,6 @@
     }
   }
 
-  function boxStyle(f: Field) {
-    return `left:${f.x * 100}%;top:${f.y * 100}%;width:${f.w * 100}%;height:${f.h * 100}%`;
-  }
-
-  /** Text size as pdf.rs draws it, relative to the page width. */
-  function fontSize(f: Field, page: { widthPt: number; heightPt: number }) {
-    const points = f.font_size ?? Math.min(12, Math.max(6, f.h * page.heightPt * 0.68));
-    return (points / page.widthPt) * 100;
-  }
-
   init();
 
   /** The session goes in a header, never in a URL (history, logs, referrers). */
@@ -441,34 +415,6 @@
 
 {#snippet consent()}
   <p class="small muted">By submitting, you confirm the entries above and agree that your hand-drawn signature is legally binding. Submitted sections cannot be changed afterwards.</p>
-{/snippet}
-
-{#snippet check()}
-  <svg class="check" viewBox="0 0 100 100" role="img" aria-label="checked"><path d="M16 52 40 78 84 22" /></svg>
-{/snippet}
-
-<!-- an input drawn right on the PDF, in the size its text gets there -->
-{#snippet cell(f: Field)}
-  {#if f.type === 'signature'}
-    <button type="button" class="cell" id="in-{f.id}" aria-label="{f.name}: sign" onclick={() => (padFor = f)}>
-      {#if input[f.id]}<img src={input[f.id]} alt="signature" />{:else}<span class="ph">✍ Sign</span>{/if}
-    </button>
-  {:else if f.type === 'checkbox'}
-    <button type="button" class="cell" id="in-{f.id}" role="checkbox" aria-checked={input[f.id] === CHECKED} aria-label={f.name} onclick={() => (input[f.id] = input[f.id] === CHECKED ? '' : CHECKED)}>
-      {#if input[f.id] === CHECKED}{@render check()}{/if}
-    </button>
-  {:else if f.type === 'select'}
-    <select class="cell" id="in-{f.id}" aria-label={f.name} bind:value={input[f.id]}>
-      <option value="">{f.name}</option>
-      {#each f.options ?? [] as o}<option value={o}>{o}</option>{/each}
-    </select>
-  {:else if f.type === 'date'}
-    <input class="cell" id="in-{f.id}" type="text" inputmode="numeric" autocomplete="off" aria-label="{f.name} (dd.mm.yyyy)" placeholder="dd.mm.yyyy" value={isoToText(input[f.id] ?? '')} oninput={dotDate} onchange={(e) => (input[f.id] = textToIso(e.currentTarget.value) ?? e.currentTarget.value.trim())} />
-  {:else if f.type === 'number'}
-    <input class="cell" id="in-{f.id}" type="number" step="any" min={f.min} max={f.max} aria-label={f.name} placeholder={f.placeholder ?? f.name} value={input[f.id] ?? ''} oninput={(e) => (input[f.id] = e.currentTarget.value)} />
-  {:else}
-    <input class="cell" id="in-{f.id}" type="text" aria-label={f.name} placeholder={f.placeholder ?? f.name} bind:value={input[f.id]} />
-  {/if}
 {/snippet}
 
 <div class="sign-page">
@@ -565,51 +511,7 @@
 
       {#if mode === 'form'}
         {#each [...openRequired, ...visibleOptional] as s (s.id)}
-          <div class={['card sec-card', { inactive: !active[s.id] }]}>
-            {#if !unnamed || !s.required}
-              <div class="row">
-                {#if !unnamed}<h3 class="grow" style="margin:0">{s.name}</h3>{/if}
-                {#if s.required}
-                  <span class="badge pending">required</span>
-                {:else}
-                  <label class="inline"><input type="checkbox" bind:checked={active[s.id]} /> fill now</label>
-                {/if}
-              </div>
-            {/if}
-            {#if active[s.id]}
-              <div class="fields">
-                {#each fieldsOf(s.id) as f (f.id)}
-                  <div class="field">
-                    {#if f.type === 'checkbox'}
-                      <label class="inline"><input id="in-{f.id}" type="checkbox" checked={input[f.id] === CHECKED} onchange={(e) => (input[f.id] = e.currentTarget.checked ? CHECKED : '')} /> <span>{f.name}{#if f.required}<span class="req"> *</span>{/if}</span></label>
-                    {:else}
-                      <label for="in-{f.id}">{f.name}{#if f.required && !f.autofill}<span class="req"> *</span>{/if}</label>
-                      {#if f.autofill}
-                        <div class="auto-val">{autofillPreview(f)} <span class="muted small">(filled automatically)</span></div>
-                      {:else if f.type === 'signature'}
-                        {#if input[f.id]}
-                          <div class="sig-preview"><img class="signature" src={input[f.id]} alt="signature" /><button class="small" id="in-{f.id}" onclick={() => (padFor = f)}>Redo</button><button class="small ghost" onclick={() => delete input[f.id]}>Remove</button></div>
-                        {:else}
-                          <button id="in-{f.id}" class="sign-btn" onclick={() => (padFor = f)}>✍ Click to sign</button>
-                        {/if}
-                      {:else if f.type === 'date'}
-                        <div class="row"><DateInput id="in-{f.id}" bind:value={input[f.id]} /><button class="small" onclick={() => (input[f.id] = localToday())}>Today</button></div>
-                      {:else if f.type === 'number'}
-                        <input id="in-{f.id}" type="number" step="any" min={f.min} max={f.max} placeholder={f.placeholder} value={input[f.id] ?? ''} oninput={(e) => (input[f.id] = e.currentTarget.value)} />
-                      {:else if f.type === 'select'}
-                        <select id="in-{f.id}" bind:value={input[f.id]}>
-                          <option value="">— select —</option>
-                          {#each f.options ?? [] as o}<option value={o}>{o}</option>{/each}
-                        </select>
-                      {:else}
-                        <input id="in-{f.id}" type="text" placeholder={f.placeholder} bind:value={input[f.id]} />
-                      {/if}
-                    {/if}
-                  </div>
-                {/each}
-              </div>
-            {/if}
-          </div>
+          <SectionForm section={s} fields={fieldsOf(s.id)} {unnamed} bind:input bind:active={active[s.id]} personName={form.person_name} onsign={(f) => (padFor = f)} />
         {/each}
         {#if openOptional.length > visibleOptional.length}
           <button class="ghost" onclick={() => (showOptional += 3)}>+ Show more sections ({openOptional.length - visibleOptional.length} left)</button>
@@ -629,27 +531,7 @@
           {#if docError}
             <p class="error" role="alert">{docError} <button class="small" onclick={showDocument}>Retry</button></p>
           {:else if doc}
-            <PdfViewer {doc}>
-              {#snippet overlay(page)}
-                {#each form!.template.fields.filter((f) => f.page === page.index) as f (f.id)}
-                  {const stored = $derived(form!.values[f.id])}
-                  {#if isEditable(f)}
-                    <div class={['box editable', { required: f.required }]} style={boxStyle(f)} style:font-size="{fontSize(f, page)}cqw" title={f.name}>
-                      {@render cell(f)}
-                    </div>
-                  {:else if !stored && canFill(f)}
-                    <button type="button" class="box openable" style={boxStyle(f)} title={f.name} aria-label="Fill in {f.name}" onclick={() => focusField(f)}></button>
-                  {:else}
-                    <div class="box" style={boxStyle(f)} style:font-size="{fontSize(f, page)}cqw">
-                      {#if stored?.image}<img src={stored.image} alt="signature" />
-                      {:else if stored && f.type === 'checkbox'}{@render check()}
-                      {:else if stored}<span>{stored.display ?? stored.value}</span>
-                      {:else if f.autofill && active[f.section]}<span class="auto">{autofillPreview(f)}</span>{/if}
-                    </div>
-                  {/if}
-                {/each}
-              {/snippet}
-            </PdfViewer>
+            <PdfFields {doc} fields={form.template.fields} values={form.values} bind:input {active} {canFill} personName={form.person_name} onsign={(f) => (padFor = f)} onadd={focusField} />
           {:else}
             <p class="muted">Loading PDF…</p>
           {/if}
@@ -720,36 +602,8 @@
     .column { padding: 10px; }
   }
   .jump-bar.away { display: none; }
-  .box {
-    position: absolute; padding: 0; border: 0; border-radius: 2px; background: transparent;
-    display: flex; align-items: center; overflow: hidden; color: #111; line-height: 1.15;
-    font-family: Helvetica, Arial, sans-serif; font-weight: 400; cursor: default; justify-content: flex-start;
-  }
-  .box.editable { background: rgba(47, 91, 211, 0.12); outline: 1.5px solid rgba(47, 91, 211, 0.7); }
-  .box.editable.required { outline-color: rgba(214, 120, 0, 0.85); background: rgba(255, 170, 0, 0.12); }
-  .box.editable:focus-within { background: #fff; outline-width: 2.5px; }
-  .box.openable { background: rgba(120, 130, 150, 0.08); outline: 1px dashed rgba(120, 130, 150, 0.5); cursor: pointer; }
-  .box .cell {
-    width: 100%; height: 100%; min-width: 0; min-height: 0; margin: 0; padding: 0 2px; border: 0; border-radius: 0; outline: none;
-    background: transparent; color: #111; font: inherit; display: flex; align-items: center; justify-content: flex-start; color-scheme: light;
-  }
-  .box button.cell { cursor: pointer; justify-content: center; }
-  .box .cell::placeholder { color: rgba(47, 91, 211, 0.75); }
-  .box img { max-width: 100%; max-height: 100%; margin: auto; display: block; }
-  .box .check { width: 100%; height: 100%; }
-  .box .check path { fill: none; stroke: #111; stroke-width: 11; stroke-linecap: round; stroke-linejoin: round; }
-  .box span { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; padding: 0 2px; }
-  .box .ph { color: rgba(47, 91, 211, 0.85); font-size: 0.9em; }
-  .box .auto { color: #444; }
   .sec { padding: 4px 0; }
   .sec.done { color: var(--ok); }
-  .sec-card.inactive { opacity: 0.8; }
-  .fields { margin-top: 12px; }
-  .req { color: var(--warn); }
-  .sign-btn { width: 100%; height: 64px; border-style: dashed; color: var(--accent-text); }
-  .sig-preview { display: flex; flex-wrap: wrap; min-width: 0; align-items: center; gap: 8px; border: 1px solid var(--border); border-radius: var(--radius); padding: 6px; }
-  .sig-preview img { height: 48px; max-width: 100%; min-width: 0; flex: 1 1 100%; object-fit: contain; object-position: left; }
-  .auto-val { padding: 6px 0; }
   .submit-card.pinned { position: sticky; bottom: 0; z-index: 5; box-shadow: 0 -6px 20px rgba(0, 0, 0, 0.18); }
   #review-title:focus { outline: none; }
 </style>

@@ -54,7 +54,6 @@ pub struct TemplateSummary {
     pub documents: usize,
     pub created_at: Option<String>,
     pub folder: Option<String>,
-    pub imported: bool,
 }
 
 impl Client {
@@ -254,7 +253,6 @@ impl Client {
                 documents: t["documents"].as_array().map(|a| a.len()).unwrap_or(0),
                 created_at: t["created_at"].as_str().map(String::from),
                 folder: t["folder_name"].as_str().map(String::from),
-                imported: false,
             })
             .collect())
     }
@@ -611,11 +609,12 @@ async fn import_template(job: &Run<'_>, client: &Client, ds_id: i64, req: &Impor
                 });
             }
         }
-        let sections: Vec<Section> = if roles.is_empty() {
+        let mut sections: Vec<Section> = if roles.is_empty() {
             vec![Section { id: 0, name: "Main".into(), required: true }]
         } else {
             roles.iter().enumerate().map(|(i, (_, n))| Section { id: i as u32, name: n.clone(), required: true }).collect()
         };
+        rename_docuseal_parties(&mut sections);
         let t = {
             let _gate = state.gate.read().await;
             service::create_template(state, &name, &merged, fields, sections, Some(source.clone())).await?
@@ -766,16 +765,15 @@ async fn import_submission(
         person = person_by_discord(&state.pool, d).await?;
     }
     let discord_known = person.is_some();
-    if person.is_none() {
-        if let Some(e) = &email {
+    if person.is_none()
+        && let Some(e) = &email {
             person = sqlx::query_as("SELECT * FROM persons WHERE lower(email) = lower(?) LIMIT 1").bind(e).fetch_optional(&state.pool).await?;
         }
-    }
     // Repeat signers often use another e-mail address (or none) the next time. Take the one
     // person with this name, unless their e-mail or Discord account says it is someone else.
     let mut by_name = false;
-    if person.is_none() {
-        if let Some(n) = &pname {
+    if person.is_none()
+        && let Some(n) = &pname {
             let mut hits = persons_by_name(&state.pool, n).await?;
             if hits.len() == 1 {
                 let p = hits.remove(0);
@@ -787,7 +785,6 @@ async fn import_submission(
                 }
             }
         }
-    }
     // a new person is only written together with the submission (see below)
     let new_person = match &person {
         Some(_) => None,
@@ -850,10 +847,9 @@ async fn import_submission(
                         Value::Array(a) => a.iter().map(|x| x.as_str().map(String::from).unwrap_or(x.to_string())).collect::<Vec<_>>().join(", "),
                         other => other.to_string(),
                     };
-                    // templates imported before the checkbox type have text fields here
                     let s = match (ds_type.as_str(), s.as_str()) {
-                        ("checkbox", "true" | "X") if ours[0].kind == FieldKind::Checkbox => CHECKED.to_string(),
-                        ("checkbox", "true" | "X") => "X".to_string(),
+                        // staff may have turned the imported checkbox into a text field
+                        ("checkbox", "true" | "X") => if ours[0].kind == FieldKind::Checkbox { CHECKED.to_string() } else { "X".to_string() },
                         ("checkbox", _) if ours[0].kind == FieldKind::Checkbox => continue,
                         _ => s,
                     };

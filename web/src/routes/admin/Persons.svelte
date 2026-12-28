@@ -1,15 +1,16 @@
 <script lang="ts">
-  import { admin, copy, type PersonGroup, type Template } from '../../lib/api';
+  import { admin, copy, type PersonGroup, type PersonListItem, type Template } from '../../lib/api';
   import ListPagination from '../../lib/ListPagination.svelte';
+  import PersonPicker, { personDetails, type PickedPerson } from '../../lib/PersonPicker.svelte';
   import { pagedList, pageSize } from '../../lib/paged-list.svelte';
   import { route } from '../../lib/router.svelte';
   import { isAdmin } from '../../lib/session.svelte';
   import { errorText, toast, toastError } from '../../lib/toast.svelte';
 
-  // Duplicate-name badges, global sorting, and merge choices require the whole
-  // matching set. Keep this explicit exception until the API supports those features.
-  const people = pagedList<any>((p) => p.name, { eager: true });
-  const list = $derived(people.items);
+  type SortKey = 'name' | 'discord' | 'documents';
+  let sortKey = $state<SortKey>('name');
+  let descending = $state(false);
+  const people = pagedList<PersonListItem>((p) => p.sort_key);
   let groups = $state<PersonGroup[]>([]);
   let addGroup = $state('');
   let q = $state(route.query.get('q') ?? '');
@@ -27,7 +28,7 @@
   let newId = $state('');
   // per person actions
   let addDiscord = $state('');
-  let mergeInto = $state('');
+  let mergeInto = $state<PickedPerson | null>(null);
   let linkTemplate = $state('');
   let createdLink = $state('');
   // on phones the two forms start closed so the list is on the first screen
@@ -36,7 +37,7 @@
   admin.get('/templates').then((t) => (templates = t));
   admin.get<PersonGroup[]>('/groups').then((result) => (groups = result)).catch((e) => (error = e.message));
 
-  const path = $derived(`/persons?q=${encodeURIComponent(q)}`);
+  const path = $derived(`/persons?sort=${sortKey}&desc=${descending}&q=${encodeURIComponent(q)}`);
   $effect(() => {
     const query = path;
     const timer = setTimeout(() => people.load(query), q ? 150 : 0);
@@ -72,48 +73,27 @@
     });
   };
 
-  // normalized-name duplicates (same rule as the server: case/accents/ue-spellings ignored)
-  const norm = (n: string) =>
-    n.toLowerCase().replace(/ß/g, 'ss').normalize('NFKD').replace(/[\u0300-\u036f]/g, '')
-      .replace(/ae/g, 'a').replace(/oe/g, 'o').replace(/ue/g, 'u').replace(/ss/g, 's')
-      .split(/[\s,.]+/).filter(Boolean).join(' ');
-  const dupCount = $derived(list.reduce((m, p) => m.set(norm(p.name), (m.get(norm(p.name)) ?? 0) + 1), new Map<string, number>()));
-  const isDup = (p: any) => (dupCount.get(norm(p.name)) ?? 0) > 1;
-
-  // Apply the selected ordering to all loaded pages.
-  type SortKey = 'name' | 'discord' | 'documents';
-  let sortKey = $state<SortKey>('name');
-  let sortDir = $state<1 | -1>(1);
   function sortBy(k: SortKey) {
-    people.page = 1;
-    if (sortKey === k) sortDir = sortDir === 1 ? -1 : 1;
-    else {
-      sortKey = k;
-      sortDir = k === 'documents' ? -1 : 1;
-    }
+    descending = sortKey === k ? !descending : k === 'documents';
+    sortKey = k;
   }
-  const collator = new Intl.Collator(undefined, { sensitivity: 'base', numeric: true });
-  const discordLabel = (p: any) => p.discord_accounts.map((d: any) => d.username || d.discord_id).sort(collator.compare)[0] ?? '';
-  const sorted = $derived.by(() => {
-    const byName = (a: any, b: any) => collator.compare(a.name, b.name);
-    return list.toSorted((a, b) => {
-      if (sortKey === 'documents') return sortDir * (a.submission_count - b.submission_count) || byName(a, b);
-      if (sortKey === 'discord') {
-        const da = discordLabel(a), db = discordLabel(b);
-        // people without a Discord account always come last
-        if (!da !== !db) return da ? -1 : 1;
-        return sortDir * collator.compare(da, db) || byName(a, b);
-      }
-      return sortDir * byName(a, b);
-    });
-  });
-  const arrow = (k: SortKey) => (sortKey === k ? (sortDir === 1 ? ' ▲' : ' ▼') : '');
 
-  function toggle(p: any) {
+  function toggle(p: PersonListItem) {
     openId = openId === p.id ? null : p.id;
-    addGroup = addDiscord = mergeInto = createdLink = '';
+    addGroup = addDiscord = createdLink = '';
+    mergeInto = null;
+  }
+
+  function merge(p: PersonListItem) {
+    const into = mergeInto;
+    if (!into || !confirm(`Move all documents and Discord accounts of ${p.name} to ${into.name} (${personDetails(into) || 'no further details'}) and delete the entry of ${p.name} (${personDetails(p)})?`)) return;
+    run(async () => { await admin.post('/persons/merge', { from: p.id, into: into.id }); mergeInto = null; }, 'People merged');
   }
 </script>
+
+{#snippet sortHeader(key: SortKey, label: string)}
+  <th aria-sort={sortKey === key ? (descending ? 'descending' : 'ascending') : 'none'}><button class={['sort', { on: sortKey === key }]} onclick={() => sortBy(key)}>{label}{sortKey === key ? (descending ? ' ▼' : ' ▲') : ''}</button></th>
+{/snippet}
 
 <div class="row page-head"><h1 class="grow">People</h1><a class="btn" href="/admin/persons/groups">Groups &amp; requirements</a></div>
 {#if error}<div class="error">{error}</div>{/if}
@@ -146,23 +126,23 @@
 
 <div class="card" style="margin-top:16px">
   {#if people.error}<div class="error">{people.error} <button class="small" onclick={() => people.load(path)}>Retry</button></div>{/if}
-  <input placeholder="Search name, e-mail, Discord id or username" bind:value={q} />
+  <input placeholder="Search name, e-mail, zip code, Discord id or username" bind:value={q} />
   <!-- Keyboard focus lets users scroll wide tables with the arrow keys. -->
   <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
   <div class="table-scroll" role="region" aria-label="People table" tabindex="0">
     <table style="margin-top:10px">
       <thead><tr>
-        <th aria-sort={sortKey === 'name' ? (sortDir === 1 ? 'ascending' : 'descending') : 'none'}><button class={['sort', { on: sortKey === 'name' }]} onclick={() => sortBy('name')}>Name{arrow('name')}</button></th>
-        <th aria-sort={sortKey === 'discord' ? (sortDir === 1 ? 'ascending' : 'descending') : 'none'}><button class={['sort', { on: sortKey === 'discord' }]} onclick={() => sortBy('discord')}>Discord{arrow('discord')}</button></th>
-        <th aria-sort={sortKey === 'documents' ? (sortDir === 1 ? 'ascending' : 'descending') : 'none'}><button class={['sort', { on: sortKey === 'documents' }]} onclick={() => sortBy('documents')}>Documents{arrow('documents')}</button></th>
+        {@render sortHeader('name', 'Name')}
+        {@render sortHeader('discord', 'Discord')}
+        {@render sortHeader('documents', 'Documents')}
         <th></th>
       </tr></thead>
       <tbody>
-        {#each sorted.slice((people.page - 1) * pageSize, people.page * pageSize) as p (p.id)}
+        {#each people.items.slice((people.page - 1) * pageSize, people.page * pageSize) as p (p.id)}
           <tr>
             <td><b>{p.name}</b>
               {#each p.groups as group}<span class="badge">{group.name}</span>{/each}
-              {#if isDup(p)}<span class="badge pending" title="Several people share this name - their zip code tells them apart on general links">same name{p.zip ? '' : ' · no zip!'}</span>{/if}
+              {#if p.same_name}<span class="badge pending" title="Several people share this name - their zip code tells them apart on general links">same name{p.zip ? '' : ' · no zip!'}</span>{/if}
               <div class="small muted">{[p.zip, p.email].filter(Boolean).join(' · ')}</div></td>
             <td data-label="Discord">{#each p.discord_accounts as d}<div><code>{d.discord_id}</code> <span class="small muted">{d.username ?? ''}</span></div>{:else}<span class="muted">—</span>{/each}</td>
             <td data-label="Documents"><a href="/admin/submissions?person_id={p.id}&person_name={encodeURIComponent(p.name)}" aria-label="View {p.submission_count} documents for {p.name}">{p.submission_count}</a></td>
@@ -214,13 +194,8 @@
                     </div>
                     {#if createdLink}<input readonly value={createdLink} style="margin-top:6px" />{/if}
                     <label for="mg-{p.id}" style="margin-top:10px">Merge this person into…</label>
-                    <div class="row">
-                      <select id="mg-{p.id}" bind:value={mergeInto} style="flex:1;width:auto">
-                        <option value="">— person —</option>
-                        {#each list.filter((x) => x.id !== p.id) as o}<option value={o.id}>{o.name}</option>{/each}
-                      </select>
-                      <button class="small" disabled={!mergeInto} onclick={() => confirm(`Move all documents and accounts of ${p.name} to the selected person and delete ${p.name}?`) && run(() => admin.post('/persons/merge', { from: p.id, into: mergeInto }), 'People merged')}>Merge</button>
-                    </div>
+                    <PersonPicker id="mg-{p.id}" bind:person={mergeInto} exclude={p.id} query={p.name} />
+                    <button class="small" style="margin-top:6px" disabled={!mergeInto} onclick={() => merge(p)}>Merge</button>
                     {#if isAdmin()}<button class="small danger" style="margin-top:14px" onclick={() => confirm(`Delete ${p.name} and ALL their documents?`) && run(() => admin.del(`/persons/${p.id}`), `Deleted ${p.name}`)}>Delete person</button>{/if}
                   </div>
                 </div>
@@ -231,8 +206,8 @@
       </tbody>
     </table>
   </div>
-  {#if !list.length && !people.loading && !people.error}<p class="muted">No people found.</p>{/if}
-  <ListPagination page={people.page} count={list.length} loading={people.loading} change={(p) => (people.page = p)} />
+  {#if !people.items.length && !people.loading && !people.error}<p class="muted">No people found.</p>{/if}
+  <ListPagination page={people.page} count={people.items.length} loading={people.loading} hasMore={people.hasMore} change={people.changePage} />
 </div>
 
 <style>

@@ -64,17 +64,12 @@ fn prune(state: &AppState) {
 
 /// Capture files from the previous process before accepting requests. Periodic cleanup
 /// only examines this list, so even a long-running new export cannot be mistaken for stale
-/// work. Legacy names are included to clean leftovers when upgrading.
+/// work.
 fn startup_files(dir: &std::path::Path, prefix: &str) -> std::io::Result<Vec<PathBuf>> {
     let mut files = Vec::new();
     for entry in std::fs::read_dir(dir)? {
         let entry = entry?;
-        let name = entry.file_name();
-        let Some(name) = name.to_str() else { continue };
-        let legacy = name.strip_prefix("pdfsign-export-")
-            .map(|s| s.strip_suffix(".zip").unwrap_or(s))
-            .is_some_and(|s| s.len() == 10 && s.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_'));
-        if name.starts_with(prefix) || legacy { files.push(entry.path()); }
+        if entry.file_name().to_string_lossy().starts_with(prefix) { files.push(entry.path()); }
     }
     Ok(files)
 }

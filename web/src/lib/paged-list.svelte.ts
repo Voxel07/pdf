@@ -2,7 +2,7 @@ import { admin } from './api';
 
 export const pageSize = 50;
 
-export function pagedList<T extends { id: string }>(cursorKey: (item: T) => string, { eager = false } = {}) {
+export function pagedList<T extends { id: string }>(cursorKey: (item: T) => string) {
   let items = $state<T[]>([]);
   let loading = $state(true);
   let error = $state('');
@@ -36,12 +36,10 @@ export function pagedList<T extends { id: string }>(cursorKey: (item: T) => stri
         }
         const done = batch.length < pageSize;
         // Keep the current page visible while refreshing after a change.
-        if (published) items.push(...buffered);
-        else if (done || buffered.length >= page * pageSize) {
+        if (done || buffered.length >= page * pageSize) {
           items = buffered;
           published = true;
         }
-        if (published) buffered = [];
         if (done) {
           hasMore = false;
           nextPath = null;
@@ -53,7 +51,7 @@ export function pagedList<T extends { id: string }>(cursorKey: (item: T) => stri
         url.searchParams.set('after_id', last.id);
         nextPath = url.pathname + url.search;
         hasMore = true;
-        if (published && !eager) break;
+        if (published) break;
         await new Promise((resolve) => setTimeout(resolve, 0));
       }
     } catch (e) {
