@@ -482,7 +482,8 @@ pub async fn upsert_discord_person(
     }
 }
 
-/// Moves everything from `from` into `into` and deletes `from`.
+/// Moves everything from `from` into `into` and deletes `from`. `into` takes over the ZIP code
+/// if it has none, so that a general link finds the merged person again.
 pub async fn merge_persons(pool: &SqlitePool, from: &str, into: &str) -> AppResult<Person> {
     if from == into {
         return get_person(pool, into).await;
@@ -494,6 +495,8 @@ pub async fn merge_persons(pool: &SqlitePool, from: &str, into: &str) -> AppResu
     sqlx::query("UPDATE discord_accounts SET person_id = ? WHERE person_id = ?").bind(into).bind(from).execute(&mut *tx).await?;
     sqlx::query("INSERT OR IGNORE INTO group_members (person_id, group_id) SELECT ?, group_id FROM group_members WHERE person_id = ?")
         .bind(into).bind(from).execute(&mut *tx).await?;
+    sqlx::query("UPDATE persons SET zip = (SELECT zip FROM persons WHERE id = ?) WHERE id = ? AND zip IS NULL")
+        .bind(from).bind(into).execute(&mut *tx).await?;
     sqlx::query("DELETE FROM persons WHERE id = ?").bind(from).execute(&mut *tx).await?;
     tx.commit().await?;
     get_person(pool, into).await
@@ -544,7 +547,8 @@ pub enum Identified {
 /// Identifies a signer of a general (QR) link by name and ZIP code. The ZIP code is always
 /// required and must match the one on file, so knowing a member's name is not enough to sign
 /// as them, and the answer to a request without one does not reveal whether the name exists.
-/// A registered namesake without a ZIP code on file cannot be told apart, so staff help.
+/// A registered namesake without a ZIP code on file is no match either: the signer becomes a
+/// new person and never reaches the namesake's documents. Staff can merge the two.
 pub async fn identify_by_name<'e>(ex: impl SqliteExecutor<'e>, name: &str, zip: Option<&str>) -> AppResult<Identified> {
     let name = validate_person_name(name)?;
     if name.split_whitespace().count() < 2 {
@@ -552,14 +556,9 @@ pub async fn identify_by_name<'e>(ex: impl SqliteExecutor<'e>, name: &str, zip: 
     }
     let Some(zip) = normalize_zip(zip)? else { return Ok(Identified::NeedZip) };
     let candidates = persons_by_name(ex, &name).await?;
-    let any_without_zip = candidates.iter().any(|p| p.zip.is_none());
     let mut hits: Vec<Person> = candidates.into_iter().filter(|p| p.zip.as_deref() == Some(zip.as_str())).collect();
     match hits.len() {
         1 => Ok(Identified::Person(hits.remove(0))),
-        0 if any_without_zip => Err(AppError::conflict(
-            "zip_unknown",
-            "we cannot confirm who you are with this name and zip code - please ask the staff to help you",
-        )),
         0 => Ok(Identified::New(name, zip)),
         _ => Err(AppError::conflict("ambiguous", "we could not identify you unambiguously - please contact the staff")),
     }

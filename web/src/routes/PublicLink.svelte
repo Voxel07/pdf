@@ -84,7 +84,7 @@
           <div class="field">
             <label for="zip">Zip code</label>
             <input id="zip" bind:value={zip} autocomplete="postal-code" inputmode="text" required minlength="3" maxlength="10" />
-            <p class="small muted" style="margin-top:4px">Your zip code confirms who you are. Use the one you registered with.</p>
+            <p class="small muted" style="margin-top:4px">Your zip code confirms who you are. If you registered before, use the same one. If you are new, you are added automatically.</p>
           </div>
           {#if error}<div class="error">{error}</div>{/if}
           <div class="row">

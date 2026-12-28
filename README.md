@@ -11,7 +11,7 @@ A self-hosted alternative to DocuSeal, built for Discord communities.
 * **DocuSeal import:** templates (PDF + fields) and completed submissions (values + signature images) are pulled through the DocuSeal API, and the signed PDFs are rebuilt here. The import runs in the background with a progress bar. You can also keep DocuSeal's original signed PDFs.
 * **Activity log:** recent actions (templates, documents, people, signing, bot, import, export, backups) and every server error, filterable in the admin UI under **Activity**.
 * **Light and dark theme:** follows the operating system; the admin UI has a toggle.
-* **General links + QR codes:** one link per template for everyone, e.g. printed at the entrance. People scan it, type their name and zip code, and either sign on the spot or see that they already have a valid signature. The zip code must match the one on file, so a name alone is not enough to sign for someone.
+* **General links + QR codes:** one link per template for everyone, e.g. printed at the entrance. People scan it, type their name and zip code, and either sign on the spot or see that they already have a valid signature. Someone whose name and zip code match nobody on file is added as a new person, so a name alone is not enough to sign for someone else.
 * **Backups:** scheduled snapshots of signing data and template PDFs, plus the calendar database when events are enabled. Restores invalidate credentials and signing links from the snapshot.
 * **Optional Discord bot:** handles waiver checks, equipment hand-outs, relinking a lost account, and opening authenticated event commands.
 * **Optional calendar:** manage events in the standalone calendar, subscribe to its feeds, and open events from Discord. The calendar stores its records in a separate SQLite database.
@@ -156,7 +156,7 @@ In the template editor, **General links & QR codes → Create link**, then **QR*
 1. The signer enters first and last name and their zip code.
 2. A registered person with that name and zip code: they continue as that person.
 3. Nobody with that name and zip code: a new person is created. Each client can create at most 10 new people per 10 minutes.
-4. A person with that name but no zip code on file: the signer is asked to get staff help rather than the app guessing. Add the zip code under **People** (the People page marks namesakes without one with *same name · no zip!*).
+4. A person with that name but no zip code on file also counts as no match: the signer is added as a new person and does not see the existing person's documents. The People page marks the existing one with *same name · no zip!*. If both are the same person, merge the new entry into the existing one under **People**. The merged person keeps the zip code.
 5. A valid signature shows "You're all set". If a hand-out log still has unsigned entries, the signer can open it and submit another entry. On a shared tablet, *Done - next person* resets the page.
 
 The signing page opened from a QR link uses a temporary `qr-…` address that ends with the two-hour signing session. It never shows the person's personal signing link.

@@ -922,7 +922,8 @@ async fn general_links_need_the_zip_and_never_reveal_the_personal_token() {
     let alice = create_person(&st.pool, "Alice Example", None, Some("12345")).await.unwrap();
     // a pending personal link, as the bot would DM it
     let (personal, _) = find_or_create_submission(&st.pool, &t, &alice, false, None).await.unwrap();
-    create_person(&st.pool, "Bob Nozip", None, None).await.unwrap();
+    let bob = create_person(&st.pool, "Bob Nozip", None, None).await.unwrap();
+    let (bobs, _) = find_or_create_submission(&st.pool, &t, &bob, false, None).await.unwrap();
     sqlx::query("INSERT INTO public_links (id, template_id, token, created_at) VALUES ('qr', ?, 'qr-link', ?)")
         .bind(&t.id).bind(now()).execute(&st.pool).await.unwrap();
     let (base, server) = http_app(st.clone()).await;
@@ -940,8 +941,26 @@ async fn general_links_need_the_zip_and_never_reveal_the_personal_token() {
     let reached: String = sqlx::query_scalar("SELECT submission_id FROM signer_sessions WHERE handle = ?")
         .bind(r["handle"].as_str().unwrap()).fetch_one(&st.pool).await.unwrap();
     assert_ne!(reached, personal.id);
-    // a namesake without a ZIP code on file cannot be confirmed
-    assert_eq!(identify(serde_json::json!({"name": "Bob Nozip", "zip": "12345"})).await.unwrap().status(), 409);
+    // a namesake without a ZIP code on file is no match: the signer gets a new entry they can
+    // sign, not the namesake's document, and the next scan finds that entry again
+    let identify_bob = || identify(serde_json::json!({"name": "Bob Nozip", "zip": "12345"}));
+    let r: serde_json::Value = identify_bob().await.unwrap().error_for_status().unwrap().json().await.unwrap();
+    assert_eq!(r["result"], "sign");
+    let form: serde_json::Value = client.post(format!("{base}/api/public/s/{}/submit", r["handle"].as_str().unwrap()))
+        .header("x-session", r["session"].as_str().unwrap()).json(&serde_json::json!({"values": {"name": "Bob Nozip"}}))
+        .send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
+    assert_eq!(form["status"], "completed");
+    assert_eq!(get_submission(&st.pool, &bobs.id).await.unwrap().status, "pending");
+    let r: serde_json::Value = identify_bob().await.unwrap().json().await.unwrap();
+    assert_eq!(r["result"], "valid");
+    let people = persons_by_name(&st.pool, "Bob Nozip").await.unwrap();
+    assert_eq!(people.len(), 2);
+    // merged into the namesake, the entry keeps its ZIP code and is still found
+    let new = people.iter().find(|p| p.id != bob.id).unwrap();
+    assert_eq!(merge_persons(&st.pool, &new.id, &bob.id).await.unwrap().zip.as_deref(), Some("12345"));
+    let r: serde_json::Value = identify_bob().await.unwrap().json().await.unwrap();
+    assert_eq!(r["result"], "valid");
+    assert_eq!(persons_by_name(&st.pool, "Bob Nozip").await.unwrap().len(), 1);
 
     // name + ZIP: a session on a handle, never the personal token
     let r: serde_json::Value = identify(serde_json::json!({"name": "alice  example", "zip": "12 345"})).await.unwrap().json().await.unwrap();

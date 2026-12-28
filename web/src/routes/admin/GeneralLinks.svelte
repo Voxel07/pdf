@@ -78,7 +78,7 @@
 
 <div class="card">
   <h3>General links & QR codes</h3>
-  <p class="small muted">One link for everyone, for example printed at the entrance. People enter their name and zip code and sign on the spot, or see that they already have a valid signature. The zip code must match the one on file. People who are not registered yet are added.</p>
+  <p class="small muted">One link for everyone, for example printed at the entrance. People enter their name and zip code and sign on the spot, or see that they already have a valid signature. If no one on file has that name and zip code, they are added as a new person.</p>
   <form onsubmit={create}>
     <div class="grid2">
       <input placeholder="Label (e.g. Summer camp 2026)" bind:value={label} />

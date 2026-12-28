@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.1] - 28.12.2026
+
 ### Changed
 
 - pdfsign, DIY Calendar, the signature certificate page, and Discord messages show dates as `dd.mm.yyyy` and times in 24-hour format, whatever the browser's or Discord client's language. Date and time inputs use the same format. The bot uses `TZ` for the dates in its messages.
@@ -14,6 +16,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - On small screens the admin navigation is a **Menu** button, table rows become blocks so their buttons are no longer off-screen (Documents leaves out the *Updated* date there), and the forms above the People list start closed.
 - On phones the bar at the bottom of the signing page names the next step and disappears once the submit button is on screen.
 - The help text for general links says that the zip code is always asked for.
+- General (QR) links no longer turn people away when someone with the same name is on file without a zip code. They are added as a new person and can sign right away, without access to the existing person's documents. If both are the same person, merge them under **People**.
+- Merging people keeps the zip code of the merged person when the remaining one has none.
 - Updated Bun to 1.5.0, Svelte to 5.63, Vite to 8.4.5, TypeScript to 7.1.2 in the bot, tokio to 1.55, zip to 9.10, and locked transitive dependencies.
 
 ### Fixed
