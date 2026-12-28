@@ -1,5 +1,6 @@
 <script lang="ts">
   import { admin, type PersonGroup, type Template } from '../../lib/api';
+  import { errorText, toast, toastError } from '../../lib/toast.svelte';
 
   interface Requirement {
     id: string;
@@ -52,11 +53,11 @@
     return () => { current = false; };
   });
 
-  async function change(action: () => Promise<void>) {
+  async function change(action: () => Promise<void>, done: string) {
     busy = true;
     error = '';
-    try { await action(); }
-    catch (e) { error = e instanceof Error ? e.message : String(e); }
+    try { await action(); toast(done); }
+    catch (e) { error = errorText(e); toastError(e); }
     finally { busy = false; }
   }
 
@@ -67,7 +68,7 @@
       groups = [...groups, group].sort((a, b) => a.name.localeCompare(b.name));
       groupId = group.id;
       name = '';
-    });
+    }, 'Group created');
   }
   function updateRequirement(id: string, add: boolean) {
     const path = `/groups/${groupId}/requirements/${id}`;
@@ -75,7 +76,7 @@
       if (add) await admin.put(path, {});
       else await admin.del(path);
       revision++;
-    });
+    }, add ? 'Requirement added' : 'Requirement removed');
   }
 </script>
 

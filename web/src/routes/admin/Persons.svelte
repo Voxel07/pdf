@@ -4,6 +4,7 @@
   import { pagedList, pageSize } from '../../lib/paged-list.svelte';
   import { route } from '../../lib/router.svelte';
   import { isAdmin } from '../../lib/session.svelte';
+  import { errorText, toast, toastError } from '../../lib/toast.svelte';
 
   // Duplicate-name badges, global sorting, and merge choices require the whole
   // matching set. Keep this explicit exception until the API supports those features.
@@ -15,7 +16,6 @@
   let templates = $state<Template[]>([]);
   let openId = $state<string | null>(null);
   let error = $state('');
-  let info = $state('');
 
   // new person
   let newName = $state('');
@@ -45,13 +45,13 @@
 
   async function run(fn: () => Promise<unknown>, ok?: string) {
     error = '';
-    info = '';
     try {
       await fn();
-      if (ok) info = ok;
+      if (ok) toast(ok);
       people.load(path, false);
     } catch (e) {
-      error = e instanceof Error ? e.message : String(e);
+      error = errorText(e);
+      toastError(e);
     }
   }
 
@@ -67,7 +67,7 @@
     e.preventDefault();
     run(async () => {
       const p = await admin.post('/persons/link-discord', { old_discord_id: oldId, new_discord_id: newId });
-      info = `Linked ${newId} to ${p.name}. All documents are kept.`;
+      toast(`Linked ${newId} to ${p.name}. All documents are kept.`);
       oldId = newId = '';
     });
   };
@@ -117,7 +117,6 @@
 
 <div class="row page-head"><h1 class="grow">People</h1><a class="btn" href="/admin/persons/groups">Groups &amp; requirements</a></div>
 {#if error}<div class="error">{error}</div>{/if}
-{#if info}<div class="success">{info}</div>{/if}
 
 <div class="grid2">
   <details class="card" open={formsOpen}>
@@ -191,17 +190,17 @@
                     <div class="row">
                       <input id="nm-{p.id}" bind:value={p.name} style="flex:1;width:auto" />
                       <input placeholder="Zip" bind:value={p.zip} style="width:90px" />
-                      <button class="small" onclick={() => run(() => admin.put(`/persons/${p.id}`, { name: p.name, email: p.email, zip: p.zip }), 'Saved')}>Save</button>
+                      <button class="small" onclick={() => run(() => admin.put(`/persons/${p.id}`, { name: p.name, email: p.email, zip: p.zip }), 'Person saved')}>Save</button>
                     </div>
                     <label for="dc-{p.id}" style="margin-top:10px">Discord accounts</label>
                     {#each p.discord_accounts as d}
                       <div class="row small"><code>{d.discord_id}</code> {d.username ?? ''}
-                        <button class="small ghost" onclick={() => confirm('Unlink this Discord account?') && run(() => admin.del(`/discord/${d.discord_id}`))}>unlink</button>
+                        <button class="small ghost" onclick={() => confirm('Unlink this Discord account?') && run(() => admin.del(`/discord/${d.discord_id}`), 'Discord account unlinked')}>unlink</button>
                       </div>
                     {/each}
                     <div class="row" style="margin-top:4px">
                       <input id="dc-{p.id}" placeholder="Discord id" bind:value={addDiscord} style="flex:1;width:auto" />
-                      <button class="small" onclick={() => run(() => admin.post(`/persons/${p.id}/discord`, { discord_id: addDiscord }), 'Linked')}>Link</button>
+                      <button class="small" onclick={() => run(() => admin.post(`/persons/${p.id}/discord`, { discord_id: addDiscord }), 'Discord account linked')}>Link</button>
                     </div>
                   </div>
                   <div>
@@ -211,7 +210,7 @@
                         <option value="">— template —</option>
                         {#each templates as t}<option value={t.id}>{t.name}</option>{/each}
                       </select>
-                      <button class="small" disabled={!linkTemplate} onclick={() => run(async () => { const s = await admin.post('/submissions', { template_id: linkTemplate, person_id: p.id }); createdLink = s.url; await copy(s.url); }, 'Link copied to clipboard')}>Get link</button>
+                      <button class="small" disabled={!linkTemplate} onclick={() => run(async () => { const s = await admin.post('/submissions', { template_id: linkTemplate, person_id: p.id }); createdLink = s.url; await copy(s.url); })}>Get link</button>
                     </div>
                     {#if createdLink}<input readonly value={createdLink} style="margin-top:6px" />{/if}
                     <label for="mg-{p.id}" style="margin-top:10px">Merge this person into…</label>
@@ -220,9 +219,9 @@
                         <option value="">— person —</option>
                         {#each list.filter((x) => x.id !== p.id) as o}<option value={o.id}>{o.name}</option>{/each}
                       </select>
-                      <button class="small" disabled={!mergeInto} onclick={() => confirm(`Move all documents and accounts of ${p.name} to the selected person and delete ${p.name}?`) && run(() => admin.post('/persons/merge', { from: p.id, into: mergeInto }), 'Merged')}>Merge</button>
+                      <button class="small" disabled={!mergeInto} onclick={() => confirm(`Move all documents and accounts of ${p.name} to the selected person and delete ${p.name}?`) && run(() => admin.post('/persons/merge', { from: p.id, into: mergeInto }), 'People merged')}>Merge</button>
                     </div>
-                    {#if isAdmin()}<button class="small danger" style="margin-top:14px" onclick={() => confirm(`Delete ${p.name} and ALL their documents?`) && run(() => admin.del(`/persons/${p.id}`), 'Deleted')}>Delete person</button>{/if}
+                    {#if isAdmin()}<button class="small danger" style="margin-top:14px" onclick={() => confirm(`Delete ${p.name} and ALL their documents?`) && run(() => admin.del(`/persons/${p.id}`), `Deleted ${p.name}`)}>Delete person</button>{/if}
                   </div>
                 </div>
               </td>

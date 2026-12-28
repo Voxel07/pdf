@@ -2,6 +2,7 @@ import { formatDate, formatDateTime } from './datetime';
 import { relogin, waitForLogin } from './relogin.svelte';
 import { hasUnsavedWork } from './router.svelte';
 import { session } from './session.svelte';
+import { toast } from './toast.svelte';
 
 export class ApiError extends Error {
   constructor(public status: number, public code: string, message: string) {
@@ -90,6 +91,7 @@ export async function downloadBlob(blob: Blob, filename: string) {
   a.click();
   a.remove();
   setTimeout(() => URL.revokeObjectURL(url), 10_000);
+  toast(`Downloaded ${filename}`);
 }
 
 export async function adminDownload(path: string, fallbackName: string): Promise<void> {
@@ -112,7 +114,10 @@ export async function adminFetch(path: string, fallbackName: string): Promise<{ 
 // ---------------------------------------------------------------------------------------
 // Types
 
-export type FieldKind = 'text' | 'date' | 'number' | 'select' | 'signature';
+export type FieldKind = 'text' | 'date' | 'number' | 'select' | 'checkbox' | 'signature';
+
+/** Value of a ticked checkbox field; an unticked one has none. */
+export const CHECKED = 'true';
 
 export interface Field {
   id: string;
@@ -207,9 +212,10 @@ export function randomId(len = 10) {
   return s;
 }
 
-export async function copy(text: string) {
+export async function copy(text: string, what = 'Link') {
   try {
     await navigator.clipboard.writeText(text);
+    toast(`${what} copied to the clipboard`);
   } catch {
     prompt('Copy:', text);
   }

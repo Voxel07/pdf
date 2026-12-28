@@ -5,6 +5,8 @@
   import ListPagination from '../../lib/ListPagination.svelte';
   import { pagedList, pageSize } from '../../lib/paged-list.svelte';
   import { route } from '../../lib/router.svelte';
+  import { deleteDocument } from '../../lib/delete-document';
+  import { isAdmin } from '../../lib/session.svelte';
 
   const list = pagedList<SubmissionSummary>((s) => s.updated_at);
   const personId = $derived(route.query.get('person_id') ?? '');
@@ -16,19 +18,31 @@
   let retry = $state(0);
   let preview = $state<SubmissionSummary | null>(null);
   let creating = $state(false);
+  let deletingId = $state('');
 
   admin.get('/templates?archived=true').then((t) => (templates = t));
 
-  $effect(() => {
-    retry;
+  const path = $derived.by(() => {
     const params = new URLSearchParams();
     if (personId) params.set('person_id', personId);
     if (templateId) params.set('template_id', templateId);
     if (status) params.set('status', status);
     if (q.trim()) params.set('q', q.trim());
-    const timer = setTimeout(() => list.load(`/submissions?${params}`), q ? 150 : 0);
+    return `/submissions?${params}`;
+  });
+
+  $effect(() => {
+    retry;
+    const current = path;
+    const timer = setTimeout(() => list.load(current), q ? 150 : 0);
     return () => { clearTimeout(timer); list.cancel(); };
   });
+
+  async function remove(s: SubmissionSummary) {
+    deletingId = s.id;
+    if (await deleteDocument(s)) await list.load(path, false);
+    deletingId = '';
+  }
 </script>
 
 <div class="row page-head"><h1 class="grow">{personId && personName ? `Documents for ${personName}` : 'Documents'}</h1>
@@ -73,6 +87,7 @@
               <td style="text-align:right;white-space:nowrap">
                 <button class="small" title="Preview the PDF" onclick={(e) => { e.stopPropagation(); preview = s; }}>Preview</button>
                 <button class="small" onclick={(e) => { e.stopPropagation(); copy(s.url); }}>Copy link</button>
+                {#if isAdmin()}<button class="small danger" disabled={!!deletingId} aria-label="Delete {s.template_name} of {s.person_name}" onclick={() => remove(s)}>{deletingId === s.id ? 'Deleting…' : 'Delete'}</button>{/if}
               </td>
             </tr>
           {/each}

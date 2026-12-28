@@ -501,7 +501,8 @@ enum Outcome {
 /// Maps a DocuSeal field type to ours. `None` = not importable.
 fn map_kind(t: &str, has_options: bool) -> Option<FieldKind> {
     Some(match t {
-        "text" | "cells" | "phone" | "multiple" | "checkbox" => FieldKind::Text,
+        "text" | "cells" | "phone" | "multiple" => FieldKind::Text,
+        "checkbox" => FieldKind::Checkbox,
         "number" => FieldKind::Number,
         "date" => FieldKind::Date,
         "signature" | "initials" | "image" | "stamp" => FieldKind::Signature,
@@ -849,7 +850,13 @@ async fn import_submission(
                         Value::Array(a) => a.iter().map(|x| x.as_str().map(String::from).unwrap_or(x.to_string())).collect::<Vec<_>>().join(", "),
                         other => other.to_string(),
                     };
-                    let s = if ds_type == "checkbox" && (s == "true" || s == "X") { "X".to_string() } else { s };
+                    // templates imported before the checkbox type have text fields here
+                    let s = match (ds_type.as_str(), s.as_str()) {
+                        ("checkbox", "true" | "X") if ours[0].kind == FieldKind::Checkbox => CHECKED.to_string(),
+                        ("checkbox", "true" | "X") => "X".to_string(),
+                        ("checkbox", _) if ours[0].kind == FieldKind::Checkbox => continue,
+                        _ => s,
+                    };
                     let s = if ours[0].kind == FieldKind::Date { s.get(..10).unwrap_or(&s).to_string() } else { s };
                     if s.is_empty() {
                         continue;

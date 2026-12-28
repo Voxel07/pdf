@@ -2,6 +2,7 @@
   import { admin, type Template } from '../../lib/api';
   import { modal } from '../../lib/modal';
   import { navigate } from '../../lib/router.svelte';
+  import { toast, toastError } from '../../lib/toast.svelte';
 
   /** Picks a person and a template, then opens the document with its signing link. */
   let { person: preset = null, onclose }: { person?: { id: string; name: string } | null; onclose: () => void } = $props();
@@ -40,9 +41,11 @@
     error = '';
     try {
       const s = await admin.post('/submissions', { template_id: templateId, person_id: person.id });
+      toast(s.created ? 'Document created' : 'Opened the existing document');
       navigate(`/admin/submissions/${s.id}`);
     } catch (e) {
       fail(e);
+      toastError(e);
       busy = false;
     }
   }

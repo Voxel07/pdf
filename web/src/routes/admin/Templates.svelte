@@ -1,6 +1,7 @@
 <script lang="ts">
   import { admin, type Template, fmtDate } from '../../lib/api';
   import { navigate } from '../../lib/router.svelte';
+  import { errorText, toast, toastError } from '../../lib/toast.svelte';
 
   let list = $state<Template[]>([]);
   let showArchived = $state(false);
@@ -23,9 +24,11 @@
     copyError = '';
     try {
       const t = await admin.post<Template>(`/templates/${baseId}/duplicate`, { name: copyName || null });
+      toast(`Created "${t.name}"`);
       navigate(`/admin/templates/${t.id}`);
     } catch (err) {
-      copyError = err instanceof Error ? err.message : String(err);
+      copyError = errorText(err);
+      toastError(err);
     } finally {
       copying = false;
     }
@@ -49,9 +52,11 @@
       fd.append('name', name);
       fd.append('file', file[0]);
       const t = await admin.post<Template>('/templates', fd);
+      toast(`Uploaded "${t.name}"`);
       navigate(`/admin/templates/${t.id}`);
     } catch (err) {
-      error = err instanceof Error ? err.message : String(err);
+      error = errorText(err);
+      toastError(err);
     } finally {
       uploading = false;
     }
@@ -96,7 +101,7 @@
         <tbody>
           {#each list as t (t.id)}
             <tr>
-              <td><a href="/admin/templates/{t.id}"><b>{t.name}</b></a> {#if t.category === 'handout'}<span class="badge accent">Hand-out log</span>{/if} {#if t.archived}<span class="badge">archived</span>{/if} {#if t.source}<span class="badge accent">imported</span>{/if}</td>
+              <td><a href="/admin/templates/{t.id}"><b>{t.name}</b></a> {#if t.category === 'handout'}<span class="badge accent">Continuous</span>{/if} {#if t.archived}<span class="badge">archived</span>{/if} {#if t.source}<span class="badge accent">imported</span>{/if}</td>
               <td data-label="Slug (API)"><code>{t.slug}</code></td>
               <td data-label="Fields">{t.fields.length}</td>
               <td data-label="Sections">{t.sections.length}</td>

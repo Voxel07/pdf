@@ -29,7 +29,9 @@ pub fn router() -> Router<AppState> {
         .route("/s/{token}/unlock", post(unlock).layer(DefaultBodyLimit::max(4096)))
         .route("/s/{token}/form", get(form))
         .route("/s/{token}/template.pdf", get(template_pdf))
+        .route("/s/{token}/preview.pdf", post(preview_pdf))
         .route("/s/{token}/submit", post(submit))
+        .route("/s/{token}/continue", post(continue_document).layer(DefaultBodyLimit::max(4096)))
         .route("/s/{token}/signed.pdf", get(signed_pdf))
         .route("/p/{token}", get(link_info))
         .route("/p/{token}/identify", post(link_identify).layer(DefaultBodyLimit::max(4096)))
@@ -53,7 +55,7 @@ async fn resolve_link<'e>(ex: impl sqlx::SqliteExecutor<'e>, token: &str) -> App
     .bind(Utc::now().to_rfc3339())
     .fetch_optional(ex)
     .await?
-    .ok_or_else(|| AppError::new(StatusCode::GONE, "session_ended", "this signing session has ended - scan the code again to continue"))
+    .ok_or_else(|| AppError::new(StatusCode::GONE, "session_ended", "this signing session has ended - scan the code or open your link again to continue"))
 }
 
 async fn info(State(st): State<AppState>, Path(token): Path<String>) -> AppResult<Json<Value>> {
@@ -81,7 +83,7 @@ async fn unlock(
     let ip = client_ip(&st, &headers, addr);
     limit_attempts(&st, "unlock", &ip, 50)?;
     if token.starts_with(HANDLE_PREFIX) {
-        return Err(AppError::new(StatusCode::GONE, "session_ended", "this signing session has ended - scan the code again to continue"));
+        return Err(AppError::new(StatusCode::GONE, "session_ended", "this signing session has ended - scan the code or open your link again to continue"));
     }
     if req.name.len() > 1024 {
         return Err(AppError::bad_request("name is too long"));
@@ -178,7 +180,7 @@ async fn build_form(st: &AppState, sub: &Submission) -> AppResult<Value> {
                 .fields
                 .iter()
                 .find(|f| f.id == v.field_id)
-                .and_then(|f| date_text(f, &v.value));
+                .and_then(|f| value_text(f, &v.value));
             (v.field_id.clone(), json!({ "value": v.value, "display": display, "image": image, "round_id": v.round_id }))
         })
         .collect();
@@ -194,6 +196,7 @@ async fn build_form(st: &AppState, sub: &Submission) -> AppResult<Value> {
         })
         .collect();
     let v = validity(&t, sub);
+    let can_add = can_add_handout_entries(&t, sub, &done);
     Ok(json!({
         "template": {
             "name": t.name,
@@ -204,7 +207,9 @@ async fn build_form(st: &AppState, sub: &Submission) -> AppResult<Value> {
         },
         "person_name": person.name,
         "status": if v.expired { "expired" } else { sub.status.as_str() },
-        "can_edit": sub.status == "pending" || can_add_handout_entries(&t, sub, &done),
+        "can_edit": sub.status == "pending" || can_add,
+        // a full continuous document continues on a new one
+        "can_continue": t.category == TemplateCategory::Handout && !t.archived && v.valid && !can_add,
         "completed_at": sub.completed_at,
         "valid_until": v.valid_until,
         "values": vals,
@@ -289,6 +294,50 @@ async fn submit(
     Ok(Json(build_form(&st, &sub).await?))
 }
 
+/// The document with the entered values written into it, for the signer to check before
+/// submitting. Nothing is stored.
+async fn preview_pdf(
+    State(st): State<AppState>,
+    Path(token): Path<String>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Json(req): Json<SubmitReq>,
+) -> AppResult<Response> {
+    let sub = session_submission(&st, &token, &headers).await?;
+    limit_attempts(&st, "pdf", &client_ip(&st, &headers, addr), 60)?;
+    let t = get_template(&st.pool, &sub.template_id).await?;
+    let person = get_person(&st.pool, &sub.person_id).await?;
+    Ok(pdf_response(preview_round(&st, &sub, &t, &person, &req.values).await?, "preview.pdf", true))
+}
+
+/// Opens the next document of a continuous template once every section of this one is signed.
+/// Like a general link, it answers with a temporary handle and never a personal link token.
+async fn continue_document(State(st): State<AppState>, Path(token): Path<String>, headers: HeaderMap) -> AppResult<Json<Value>> {
+    let (sub, session_hash) = session_submission_hash(&st, &token, &headers).await?;
+    let t = get_template(&st.pool, &sub.template_id).await?;
+    if t.category != TemplateCategory::Handout || !validity(&t, &sub).valid {
+        return Err(AppError::conflict("not_continuous", "this document cannot be continued"));
+    }
+    let person = get_person(&st.pool, &sub.person_id).await?;
+    let (next, created) = find_or_create_submission(&st.pool, &t, &person, false, sub.source.as_deref().filter(|s| s.starts_with("link:"))).await?;
+    let mut tx = service::begin_write(&st.pool).await?;
+    // a revocation or a new link for the signed document ends its session, also while this runs
+    let live: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM signer_sessions WHERE token_hash = ? AND submission_id = ?)")
+        .bind(&session_hash).bind(&sub.id).fetch_one(&mut *tx).await?;
+    if !live {
+        return Err(AppError::new(StatusCode::UNAUTHORIZED, "session_expired", "session expired - please enter your name again"));
+    }
+    let next = get_submission(&mut *tx, &next.id).await?;
+    check_signing_link(&st, &next)?;
+    let handle = format!("{HANDLE_PREFIX}{}", random_token(32));
+    let (session, _) = issue_session(&mut tx, &next.id, Some(&handle)).await?;
+    tx.commit().await?;
+    if created {
+        crate::activity::info(&st.pool, "signing", None, format!("{} continued '{}' on a new document", person.name, t.name)).await;
+    }
+    Ok(Json(json!({ "handle": handle, "session": session })))
+}
+
 async fn signed_pdf(
     State(st): State<AppState>,
     Path(token): Path<String>,
@@ -362,19 +411,14 @@ async fn link_identify(
     .bind(&t.id)
     .fetch_all(&st.pool)
     .await?;
-    if let Some(s) = subs.iter().find(|s| validity(&t, s).valid) {
-        let mut can_add_entries = false;
-        if t.category == TemplateCategory::Handout {
-            let values = load_value_metadata(&st.pool, &s.id).await?;
-            let rounds = load_rounds(&st.pool, &s.id).await?;
-            can_add_entries = can_add_handout_entries(&t, s, &done_sections(&t, &values, &rounds));
-        }
-        if !can_add_entries {
-            let v = validity(&t, s);
-            return Ok(Json(json!({
-                "result": "valid", "person_name": person.name, "valid_until": v.valid_until, "completed_at": s.completed_at,
-            })));
-        }
+    // a continuous document is never finished: its signer adds entries or starts the next one
+    if t.category == TemplateCategory::Standard
+        && let Some(s) = subs.iter().find(|s| validity(&t, s).valid)
+    {
+        let v = validity(&t, s);
+        return Ok(Json(json!({
+            "result": "valid", "person_name": person.name, "valid_until": v.valid_until, "completed_at": s.completed_at,
+        })));
     }
     // reuses the open document or creates one, atomically with concurrent bot / QR requests
     let (sub, _) = find_or_create_submission(&st.pool, &t, &person, false, Some(&format!("link:{}", link.id))).await?;

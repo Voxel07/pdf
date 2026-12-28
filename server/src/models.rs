@@ -8,8 +8,13 @@ pub enum FieldKind {
     Date,
     Number,
     Select,
+    /// Stored as [`CHECKED`] when ticked; an unticked box has no value.
+    Checkbox,
     Signature,
 }
+
+/// Stored value of a ticked checkbox.
+pub const CHECKED: &str = "true";
 
 /// A field placed on the template PDF. Coordinates are relative (0..1) to the displayed
 /// page with the origin in the top-left corner (the same convention DocuSeal uses).
@@ -57,7 +62,7 @@ pub struct Section {
     pub id: u32,
     pub name: String,
     /// Required sections must be completed for the document to count as signed.
-    /// Hand-out logs can add optional sections after completion.
+    /// Continuous documents can add optional sections after completion.
     #[serde(default)]
     pub required: bool,
 }
@@ -66,6 +71,7 @@ pub struct Section {
 #[serde(rename_all = "snake_case")]
 pub enum TemplateCategory {
     Standard,
+    /// Shown as "Continuous" in the UI: signers keep adding entries after completion.
     Handout,
 }
 

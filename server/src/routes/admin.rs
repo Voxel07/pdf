@@ -233,6 +233,7 @@ async fn preview_pdf(_u: Staff, State(st): State<AppState>, Path(id): Path<Strin
             field: f.clone(),
             value: match f.kind {
                 FieldKind::Signature => DrawValue::Image(sig.clone()),
+                FieldKind::Checkbox => DrawValue::Check,
                 FieldKind::Date => DrawValue::Text(format_date("2025-12-31", f.format.as_deref())),
                 FieldKind::Number => DrawValue::Text("42".into()),
                 FieldKind::Select => DrawValue::Text(f.options.first().cloned().unwrap_or_else(|| f.name.clone())),
@@ -433,7 +434,7 @@ async fn submission(_u: Staff, State(st): State<AppState>, Path(id): Path<String
                 "type": f.map(|f| f.kind),
                 "section": f.map(|f| f.section),
                 "value": fv.value,
-                "display": f.and_then(|f| date_text(f, &fv.value)),
+                "display": f.and_then(|f| value_text(f, &fv.value)),
                 "image": fv.image.as_ref().map(|i| format!("data:image/png;base64,{}", b64.encode(i))),
                 "round_id": fv.round_id,
             })

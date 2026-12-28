@@ -303,6 +303,7 @@ fn validate_template(t: &Template) -> AppResult<()> {
             }
             Some(a) if !AUTOFILL_KINDS.contains(&a) => return bad(format!("field '{}': unknown autofill '{a}'", f.name)),
             Some(_) if f.kind == FieldKind::Signature => return bad(format!("signature field '{}' cannot be autofilled", f.name)),
+            Some(_) if f.kind == FieldKind::Checkbox => return bad(format!("checkbox '{}' cannot be autofilled", f.name)),
             Some(_) => {}
         }
     }
@@ -659,7 +660,8 @@ pub async fn create_submission(
 }
 
 /// Returns the submission a person should use for a template: an open (pending) one, or a
-/// still-valid completed one, otherwise a newly created one.
+/// still-valid completed one, otherwise a newly created one. A continuous document whose
+/// sections are all signed counts as full, so its signer continues on a new one.
 /// The lookup and the insert share one write transaction, so concurrent bot / QR requests
 /// for the same person and template converge on one submission. `force_new` always creates.
 pub async fn find_or_create_submission(
@@ -678,7 +680,17 @@ pub async fn find_or_create_submission(
         .bind(&t.id)
         .fetch_all(&mut *tx)
         .await?;
-        if let Some(s) = subs.iter().find(|s| s.status == "pending").or_else(|| subs.iter().find(|s| validity(t, s).valid)) {
+        if let Some(s) = subs.iter().find(|s| s.status == "pending") {
+            return Ok((s.clone(), false));
+        }
+        for s in subs.iter().filter(|s| validity(t, s).valid) {
+            if t.category == TemplateCategory::Handout {
+                let done = done_sections(t, &load_value_metadata(&mut *tx, &s.id).await?, &load_rounds(&mut *tx, &s.id).await?);
+                // an archived template cannot start a new document, so the full one is shown
+                if !t.archived && !can_add_handout_entries(t, s, &done) {
+                    continue;
+                }
+            }
             return Ok((s.clone(), false));
         }
     }
@@ -790,6 +802,8 @@ fn validate_value(f: &Field, raw: &str) -> AppResult<String> {
             }
             Ok(v.to_string())
         }
+        FieldKind::Checkbox if v == CHECKED => Ok(v.to_string()),
+        FieldKind::Checkbox => Err(err("a checkbox is either 'true' or left out")),
         FieldKind::Signature => Ok(String::new()),
     }
 }
@@ -832,21 +846,22 @@ fn check_round(t: &Template, sub: &Submission, done: &BTreeSet<u32>, touched: &B
     Ok(())
 }
 
-/// Validates and stores a round of values from the signer.
-///
-/// Input is validated against a snapshot first (so images are decoded outside the write
-/// lock), then submission status, session, and section completion are read again inside one
-/// `BEGIN IMMEDIATE` transaction that also writes the round, its values and the status.
-/// Of two competing rounds for the same section exactly one commits. The result indicates
-/// whether the round completed the document for the first time.
-pub async fn submit_round(
+/// A round of values that passed validation but is not stored.
+struct PreparedRound {
+    touched: BTreeSet<u32>,
+    /// Field id, value, and signature image, including autofilled fields.
+    values: Vec<(String, String, Option<Vec<u8>>)>,
+}
+
+/// Validates a round of values from the signer against the current state of the document
+/// and adds the autofilled fields.
+async fn prepare_round(
     state: &AppState,
     sub: &Submission,
     t: &Template,
     person: &Person,
     input: &HashMap<String, String>,
-    ctx: SubmitContext<'_>,
-) -> AppResult<(Submission, bool)> {
+) -> AppResult<PreparedRound> {
     let pool = &state.pool;
     let values = load_value_metadata(pool, &sub.id).await?;
     let rounds = load_rounds(pool, &sub.id).await?;
@@ -904,6 +919,43 @@ pub async fn submit_round(
             new_values.push((f.id.clone(), v, None));
         }
     }
+    Ok(PreparedRound { touched, values: new_values })
+}
+
+/// The document as it would look once `input` is submitted, without the audit page and
+/// without storing anything. The same checks as for submitting apply.
+pub async fn preview_round(
+    state: &AppState,
+    sub: &Submission,
+    t: &Template,
+    person: &Person,
+    input: &HashMap<String, String>,
+) -> AppResult<Vec<u8>> {
+    let round = prepare_round(state, sub, t, person, input).await?;
+    let mut values = load_values(&state.pool, &sub.id).await?;
+    values.extend(round.values.into_iter().map(|(field_id, value, image)| FieldValue { field_id, value, image, round_id: 0 }));
+    let items = draw_items(t, &values);
+    let template_doc = state.template_document(&t.id, &t.pdf_sha256).await?;
+    Ok(state.blocking(move || pdf::render(&template_doc, &items, None)).await??)
+}
+
+/// Validates and stores a round of values from the signer.
+///
+/// Input is validated against a snapshot first (so images are decoded outside the write
+/// lock), then submission status, session, and section completion are read again inside one
+/// `BEGIN IMMEDIATE` transaction that also writes the round, its values and the status.
+/// Of two competing rounds for the same section exactly one commits. The result indicates
+/// whether the round completed the document for the first time.
+pub async fn submit_round(
+    state: &AppState,
+    sub: &Submission,
+    t: &Template,
+    person: &Person,
+    input: &HashMap<String, String>,
+    ctx: SubmitContext<'_>,
+) -> AppResult<(Submission, bool)> {
+    let pool = &state.pool;
+    let PreparedRound { touched, values: new_values } = prepare_round(state, sub, t, person, input).await?;
 
     let ts = now();
     let mut tx = begin_write(pool).await?;
@@ -1016,6 +1068,11 @@ pub fn format_date(iso: &str, fmt: Option<&str>) -> String {
         .replace("DD", &d.format("%d").to_string())
 }
 
+/// Readable text for values that are not stored the way they are shown.
+pub fn value_text(f: &Field, value: &str) -> Option<String> {
+    if f.kind == FieldKind::Checkbox { Some("✓".into()) } else { date_text(f, value) }
+}
+
 /// The formatted date for date fields and for fields autofilled with the signing date.
 pub fn date_text(f: &Field, value: &str) -> Option<String> {
     (f.kind == FieldKind::Date || f.autofill.as_deref() == Some("today")).then(|| format_date(value, f.format.as_deref()))
@@ -1026,8 +1083,19 @@ pub fn display_value(f: &Field, v: &FieldValue) -> Option<DrawValue> {
         FieldKind::Signature => v.image.clone().map(DrawValue::Image),
         FieldKind::Date => Some(DrawValue::Text(format_date(&v.value, f.format.as_deref()))),
         _ if v.value.is_empty() => None,
+        FieldKind::Checkbox => Some(DrawValue::Check),
         _ => Some(DrawValue::Text(date_text(f, &v.value).unwrap_or_else(|| v.value.clone()))),
     }
+}
+
+fn draw_items(t: &Template, values: &[FieldValue]) -> Vec<DrawItem> {
+    values
+        .iter()
+        .filter_map(|v| {
+            let f = t.fields.iter().find(|f| f.id == v.field_id)?;
+            Some(DrawItem { field: f.clone(), value: display_value(f, v)? })
+        })
+        .collect()
 }
 
 pub async fn render_submission(state: &AppState, sub: &Submission) -> AppResult<(String, Vec<u8>)> {
@@ -1052,14 +1120,7 @@ pub async fn render_submission_for(state: &AppState, sub: &Submission, t: &Templ
     let accounts = discord_accounts(&state.pool, &person.id).await?;
     let template_doc = state.template_document(&t.id, &t.pdf_sha256).await?;
 
-    let mut items = Vec::new();
-    for v in &values {
-        if let Some(f) = t.fields.iter().find(|f| f.id == v.field_id) {
-            if let Some(dv) = display_value(f, v) {
-                items.push(DrawItem { field: f.clone(), value: dv });
-            }
-        }
-    }
+    let items = draw_items(t, &values);
     let audit = if state.cfg.audit_page {
         let mut lines = vec![
             AuditLine::Title("Signature certificate".into()),

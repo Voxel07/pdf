@@ -598,6 +598,43 @@ async fn completed_documents_follow_the_current_template_category() {
 }
 
 #[tokio::test]
+async fn checkboxes_and_the_preview_follow_the_submit_rules() {
+    let e = env().await;
+    let st = &e.st;
+    let t = template(st, 0).await;
+    let mut fields = t.fields.clone();
+    fields.push(Field { kind: FieldKind::Checkbox, ..text_field("agree", 0, 0.4) });
+    fields.push(Field { kind: FieldKind::Checkbox, required: false, ..text_field("news", 0, 0.5) });
+    let update = |fields: &[Field]| serde_json::from_value(serde_json::json!({ "validity_days": null, "fields": fields })).unwrap();
+    let mut autofilled = fields.clone();
+    autofilled[1].autofill = Some("today".into());
+    assert!(update_template(st, &t.id, update(&autofilled)).await.is_err());
+    let t = update_template(st, &t.id, update(&fields)).await.unwrap();
+    let p = create_person(&st.pool, "Rosa Lang", None, None).await.unwrap();
+    let (sub, _) = find_or_create_submission(&st.pool, &t, &p, false, None).await.unwrap();
+    let h = session(st, &sub).await;
+    let input = |values: &[(&str, &str)]| values.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect::<HashMap<_, _>>();
+
+    // a required checkbox must be ticked, and "false" is not a value
+    for values in [&[("name", "Rosa Lang")][..], &[("name", "Rosa Lang"), ("agree", "false")]] {
+        assert_eq!(preview_round(st, &sub, &t, &p, &input(values)).await.unwrap_err().status.as_u16(), 400);
+        assert!(sign(st, &sub, &t, &p, &h, values).await.is_err());
+    }
+    let values = [("name", "Rosa Lang"), ("agree", "true")];
+    let preview = preview_round(st, &sub, &t, &p, &input(&values)).await.unwrap();
+    assert_eq!(crate::pdf::page_count(&preview).unwrap(), 1);
+    assert!(load_values(&st.pool, &sub.id).await.unwrap().is_empty(), "a preview stores nothing");
+    assert_eq!(get_submission(&st.pool, &sub.id).await.unwrap().status, "pending");
+
+    let sub = sign(st, &sub, &t, &p, &h, &values).await.unwrap();
+    let stored = load_values(&st.pool, &sub.id).await.unwrap();
+    assert_eq!(stored.iter().find(|v| v.field_id == "agree").unwrap().value, CHECKED);
+    assert!(!stored.iter().any(|v| v.field_id == "news"));
+    render_submission(st, &sub).await.unwrap();
+    assert_eq!(preview_round(st, &sub, &t, &p, &input(&values)).await.unwrap_err().code, "already_signed");
+}
+
+#[tokio::test]
 async fn revocation_wins_over_a_racing_first_round() {
     let e = env().await;
     let st = &e.st;
@@ -992,9 +1029,28 @@ async fn general_links_need_the_zip_and_never_reveal_the_personal_token() {
         .send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
     assert_eq!(continued["values"]["item1"]["value"], "Helmet");
     assert_eq!(continued["can_edit"], false);
+    assert_eq!(continued["can_continue"], true);
     assert_eq!(load_rounds(&st.pool, &personal.id).await.unwrap().len(), 2);
+    // a full continuous document continues on a new one, from its own page and from the code
+    let go_on = |session: &str| client.post(format!("{continued_page}/continue")).header("x-session", session).send();
+    assert_eq!(go_on("wrong").await.unwrap().status(), 401);
+    let next: serde_json::Value = go_on(addition["session"].as_str().unwrap()).await.unwrap().error_for_status().unwrap().json().await.unwrap();
     let full: serde_json::Value = identify_alice().await.unwrap().json().await.unwrap();
-    assert_eq!(full["result"], "valid");
+    assert_eq!(full["result"], "sign");
+    let mut reached = Vec::new();
+    for r in [&next, &full] {
+        reached.push(sqlx::query_scalar::<_, String>("SELECT submission_id FROM signer_sessions WHERE handle = ?")
+            .bind(r["handle"].as_str().unwrap()).fetch_one(&st.pool).await.unwrap());
+    }
+    assert_ne!(reached[0], personal.id);
+    assert_eq!(reached[0], reached[1], "the open next document is reused");
+    let next_doc = get_submission(&st.pool, &reached[0]).await.unwrap();
+    assert_eq!(next_doc.status, "pending");
+    assert!(!next.to_string().contains(&next_doc.token));
+    assert!(validity(&t, &get_submission(&st.pool, &personal.id).await.unwrap()).valid, "the signed document stays valid");
+    // a standard document is finished for good
+    set_template_category(st, &t, TemplateCategory::Standard).await;
+    assert_eq!(go_on(addition["session"].as_str().unwrap()).await.unwrap().status(), 409);
     // once the session ends, so does the handle
     sqlx::query("UPDATE signer_sessions SET expires_at = '2000-01-01'").execute(&st.pool).await.unwrap();
     assert_eq!(client.get(&page).send().await.unwrap().status(), 410);

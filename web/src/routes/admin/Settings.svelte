@@ -2,6 +2,7 @@
   import { admin, copy, fmtDateTime } from '../../lib/api';
   import { session, isAdmin } from '../../lib/session.svelte';
   import ExportPanel from './ExportPanel.svelte';
+  import { attempt, errorText, toast, toastError } from '../../lib/toast.svelte';
 
   let keys = $state<any[]>([]);
   let users = $state<any[]>([]);
@@ -11,7 +12,6 @@
   let resetting = $state(false);
   let resetError = $state('');
   let sessionError = $state('');
-  let sessionMessage = $state('');
   let revokingUser = $state('');
 
   async function resetData(e: SubmitEvent) {
@@ -23,7 +23,8 @@
       await admin.del('/data', { confirmation });
       location.replace('/admin');
     } catch (err) {
-      resetError = err instanceof Error ? err.message : String(err);
+      resetError = errorText(err);
+      toastError(err);
       resetting = false;
     }
   }
@@ -33,22 +34,22 @@
     keys = await admin.get('/api-keys');
     users = await admin.get('/users');
   }
-  load();
+  load().catch(toastError);
 
   async function revokeSessions(id: string) {
     if (revokingUser || !confirm('Revoke all active sessions for this user?')) return;
     revokingUser = id;
     sessionError = '';
-    sessionMessage = '';
     try {
       const { revoked } = await admin.del<{ revoked: number }>(`/users/${id}/sessions`);
       if (id === session.user?.id) {
         location.replace('/auth/logout');
         return;
       }
-      sessionMessage = `Revoked ${revoked} session(s).`;
+      toast(`Revoked ${revoked} session(s)`);
     } catch (error) {
-      sessionError = error instanceof Error ? error.message : String(error);
+      sessionError = errorText(error);
+      toastError(error);
     } finally {
       revokingUser = '';
     }
@@ -56,9 +57,10 @@
 
   async function create(e: SubmitEvent) {
     e.preventDefault();
-    const r = await admin.post('/api-keys', { name: keyName });
-    newKey = r.key;
-    await load();
+    await attempt(async () => {
+      newKey = (await admin.post('/api-keys', { name: keyName })).key;
+      await load();
+    }, 'Token created');
   }
 </script>
 
@@ -73,7 +75,7 @@
       <button class="primary" type="submit">Generate token</button>
     </form>
     {#if newKey}
-      <div class="success">New token (shown only once): <code>{newKey}</code> <button class="small" onclick={() => copy(newKey)}>Copy</button></div>
+      <div class="success">New token (shown only once): <code>{newKey}</code> <button class="small" onclick={() => copy(newKey, 'Token')}>Copy</button></div>
     {/if}
     <!-- Keyboard focus lets users scroll wide tables with the arrow keys. -->
     <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
@@ -83,7 +85,7 @@
         <tbody>
           {#each keys as k (k.id)}
             <tr><td>{k.name}</td><td data-label="Created by">{k.created_by ?? '—'}</td><td data-label="Created">{fmtDateTime(k.created_at)}</td><td data-label="Last used">{fmtDateTime(k.last_used_at)}</td>
-              <td style="text-align:right"><button class="small danger" onclick={async () => { if (confirm('Revoke this token?')) { await admin.del(`/api-keys/${k.id}`); load(); } }}>Revoke</button></td></tr>
+              <td style="text-align:right"><button class="small danger" onclick={async () => { if (confirm('Revoke this token?') && (await attempt(() => admin.del(`/api-keys/${k.id}`), 'Token revoked'))) await load(); }}>Revoke</button></td></tr>
           {:else}
             <tr><td colspan="5" class="muted">No tokens yet.</td></tr>
           {/each}
@@ -100,7 +102,6 @@
     <h2>Users</h2>
     <p class="muted">Sessions last 15 minutes. Remove group access in authentik and revoke sessions here to end access immediately.</p>
     {#if sessionError}<div class="error" role="alert">{sessionError}</div>{/if}
-    {#if sessionMessage}<div class="success" role="status">{sessionMessage}</div>{/if}
     <!-- Keyboard focus lets users scroll wide tables with the arrow keys. -->
     <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
     <div class="table-scroll" role="region" aria-label="Users table" tabindex="0">

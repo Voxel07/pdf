@@ -1,5 +1,6 @@
 <script lang="ts">
   import { route } from './lib/router.svelte';
+  import Toasts from './lib/Toasts.svelte';
 
   // a personal link token, or the `qr-` handle of a session opened through a general link
   const signToken = $derived(/^\/s\/((?:qr-)?[A-Za-z0-9]+)\/?$/.exec(route.path)?.[1]);
@@ -12,6 +13,8 @@
   const inAdmin = $derived(route.path.startsWith('/admin') && !signedInRoute);
   const adminRoute = $derived(inAdmin ? import('./routes/admin/AdminApp.svelte') : null);
 </script>
+
+<Toasts />
 
 {#if signToken}
   {#await signRoute}

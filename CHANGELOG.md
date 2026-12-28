@@ -7,6 +7,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.2] - 28.12.2026
+
+
+### Added
+
+- Checkbox fields. A ticked box puts a check mark on the PDF; a required one must be ticked. New DocuSeal imports use this type for checkboxes.
+- Signers check the finished PDF before they sign. They fill in text boxes, choose **Review document**, and accept the PDF with their entries written into it. **Fill in on the PDF** switches to typing directly on the document.
+- Every action in the admin UI and on the signing page shows an alert in the top right corner with its result.
+- Admins can delete a document directly in the **Documents** list.
+- `POST /api/public/s/{token}/preview.pdf` renders entries without storing them, and `POST /api/public/s/{token}/continue` opens the next document of a continuous template.
+
+### Changed
+
+- The **Hand-out log** category is now called **Continuous**. Existing templates keep their category, and the API still uses the value `handout`.
+
+### Fixed
+
+- Continuous documents can always be continued. When every section was signed, general links answered "You're all set" and the signing page offered nothing more. Now general links, the bot, and the signing page's **Continue on a new document** button open a new document, and the full one stays valid.
+- Entries are kept when the signing session expires and the name is entered again.
+
 ## [0.1.1] - 28.12.2026
 
 ### Changed

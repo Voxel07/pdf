@@ -7,6 +7,7 @@
   import PdfViewer from '../../lib/PdfViewer.svelte';
   import GeneralLinks from './GeneralLinks.svelte';
   import PdfPreview from '../../lib/PdfPreview.svelte';
+  import { errorText, toast, toastError } from '../../lib/toast.svelte';
 
   let { id }: { id: string } = $props();
 
@@ -18,7 +19,6 @@
   let dirty = $state(false);
   onDestroy(guardLeaving(() => (dirty ? 'This template has unsaved changes. Leave without saving them?' : null)));
   let saving = $state(false);
-  let msg = $state('');
   let error = $state('');
   let layoutLocked = $state(false);
   let savedLayout = $state<{ fields: Field[]; sections: Section[] }>({ fields: [], sections: [] });
@@ -47,9 +47,10 @@
     duplicating = true;
     try {
       const copy = await admin.duplicateTemplate(id, `${t.name} (copy)`);
+      toast(`Created "${copy.name}"`);
       dirty = false;
       navigate(`/admin/templates/${copy.id}`);
-    } catch (e) { error = e instanceof Error ? e.message : String(e); }
+    } catch (e) { error = errorText(e); toastError(e); }
     finally { duplicating = false; }
   }
   let repeatCount = $state<Record<number, number>>({});
@@ -60,6 +61,7 @@
     { kind: 'date', label: 'Date', icon: '📅', w: 0.15, h: 0.025 },
     { kind: 'number', label: 'Number', icon: '#', w: 0.1, h: 0.025 },
     { kind: 'select', label: 'Select', icon: '▾', w: 0.2, h: 0.025 },
+    { kind: 'checkbox', label: 'Checkbox', icon: '☑', w: 0.025, h: 0.018 },
     { kind: 'signature', label: 'Signature', icon: '✍', w: 0.22, h: 0.06 },
   ];
   const kindInfo = (k: FieldKind) => KINDS.find((x) => x.kind === k)!;
@@ -95,7 +97,6 @@
 
   function touch() {
     dirty = true;
-    msg = '';
   }
 
   function uniqueName(base: string, except?: string) {
@@ -129,7 +130,7 @@
       id: randomId(),
       name: uniqueName(`${info.label} 1`),
       type: tool,
-      required: true,
+      required: tool !== 'checkbox',
       section: currentSection,
       page,
       x: p.x,
@@ -220,7 +221,7 @@
   function removeSection(s: Section) {
     if (sectionLocked(s.id)) return;
     const n = t!.fields.filter((f) => f.section === s.id).length;
-    if (t!.sections.length <= 1) return alert('A template needs at least one section.');
+    if (t!.sections.length <= 1) return toast('A template needs at least one section.', 'error');
     if (n && !confirm(`Delete section "${s.name}" and its ${n} field(s)?`)) return;
     t!.fields = t!.fields.filter((f) => f.section !== s.id);
     t!.sections = t!.sections.filter((x) => x.id !== s.id);
@@ -243,7 +244,7 @@
   function repeatSection(s: Section) {
     if (sectionLocked(s.id)) return;
     const fs = t!.fields.filter((f) => f.section === s.id);
-    if (!fs.length) return alert('Add fields to this section first.');
+    if (!fs.length) return toast('Add fields to this section first.', 'error');
     const n = repeatCount[s.id] ?? 1;
     const off = (repeatOffset[s.id] ?? +(sectionHeight(s.id) * 100 + 0.3).toFixed(2)) / 100;
     // only copies that fit on the page entirely are made; clamping them to the bottom edge
@@ -259,7 +260,7 @@
         t!.fields.push({ ...$state.snapshot(f), id: randomId(), section: sid, y: clamp(f.y + off * i, 0, 1 - f.h), name: uniqueName(bump(f.name, i)) });
       }
     }
-    if (made < n) alert(made ? `Only ${made} of ${n} copies fit on the page.` : 'No copy fits below this section on the page.');
+    if (made < n) toast(made ? `Only ${made} of ${n} copies fit on the page.` : 'No copy fits below this section on the page.', 'error');
     if (made) touch();
   }
 
@@ -279,7 +280,7 @@
       });
       rememberLayout(t);
       dirty = false;
-      msg = 'Saved';
+      toast('Template saved');
     } catch (e) {
       if (e instanceof ApiError && e.status === 409 && e.code === 'template_signed') {
         layoutLocked = true;
@@ -288,7 +289,8 @@
         notice?.focus({ preventScroll: true });
         notice?.scrollIntoView({ behavior: 'smooth', block: 'center' });
       }
-      error = e instanceof Error ? e.message : String(e);
+      error = errorText(e);
+      toastError(e);
     } finally {
       saving = false;
     }
@@ -308,10 +310,12 @@
     if (name === null) return;
     try {
       const c = await admin.duplicateTemplate(id, name);
+      toast(`Created "${c.name}"`);
       dirty = false; // already confirmed above
       navigate(`/admin/templates/${c.id}`);
     } catch (e) {
-      error = e instanceof Error ? e.message : String(e);
+      error = errorText(e);
+      toastError(e);
     }
   }
 
@@ -331,9 +335,11 @@
       else if (action === 'archive') await admin.put(`/templates/${id}`, { archived: true });
       else await admin.del(`/templates/${id}`);
       dirty = false;
+      toast(action === 'delete' ? 'Template deleted' : action === 'archive' ? 'Template archived' : 'Template removed');
       navigate('/admin/templates');
     } catch (err) {
-      error = err instanceof Error ? err.message : String(err);
+      error = errorText(err);
+      toastError(err);
     } finally {
       removing = false;
     }
@@ -380,7 +386,6 @@
       {#each t.sections as s}<option value={s.id} disabled={sectionLocked(s.id)}>{s.name}{sectionLocked(s.id) ? ' (locked)' : ''}</option>{/each}
     </select>
     <span class="spacer"></span>
-    {#if msg}<span class="badge completed">{msg}</span>{/if}
     {#if dirty}<span class="badge pending">unsaved</span>{/if}
     <button class="small" onclick={preview}>Preview PDF</button>
     <button class="primary small" onclick={save} disabled={saving}>{saving ? 'Saving…' : 'Save'}</button>
@@ -441,7 +446,7 @@
           <div class="field" style="margin-top:10px"><label for="fn">Name (shown to signer, unique)</label><input id="fn" bind:value={sel.name} oninput={touch} /></div>
           <div class="grid2">
             <div class="field"><label for="ft">Type</label>
-              <select id="ft" bind:value={sel.type} onchange={touch}>{#each KINDS as k}<option value={k.kind}>{k.label}</option>{/each}</select>
+              <select id="ft" bind:value={sel.type} onchange={() => { if (sel!.type === 'checkbox') sel!.autofill = undefined; touch(); }}>{#each KINDS as k}<option value={k.kind}>{k.label}</option>{/each}</select>
             </div>
             <div class="field"><label for="fs">Section</label>
               <select id="fs" bind:value={sel.section} onchange={touch}>{#each t.sections as s}<option value={s.id} disabled={sectionLocked(s.id)}>{s.name}{sectionLocked(s.id) ? ' (locked)' : ''}</option>{/each}</select>
@@ -450,6 +455,7 @@
           <div class="row" style="margin-bottom:10px">
             <label class="inline"><input type="checkbox" bind:checked={sel.required} onchange={touch} /> required</label>
           </div>
+          {#if sel.type !== 'checkbox'}
           <div class="field"><label for="fa">Autofill (not editable by signer)</label>
             <select id="fa" value={sel.autofill ?? ''} onchange={(e) => { sel!.autofill = (e.target as HTMLSelectElement).value || undefined; touch(); }}>
               <option value="">— none —</option>
@@ -458,6 +464,9 @@
               <option value="discord_id">Discord ID</option>
             </select>
           </div>
+          {:else}
+            <p class="small muted">The PDF gets a check mark when the signer ticks this. Mark it required if the signer must tick it.</p>
+          {/if}
           {#if sel.type === 'select'}
             <div class="field"><label for="fo">Options (one per line)</label>
               <textarea id="fo" rows="6" value={(sel.options ?? []).join('\n')} oninput={(e) => { sel!.options = (e.target as HTMLTextAreaElement).value.split('\n').map((s) => s.trim()).filter(Boolean); touch(); }}></textarea>
@@ -476,7 +485,7 @@
               <div class="field"><label for="fmax">Max</label><input id="fmax" type="number" value={sel.max ?? ''} oninput={(e) => { const v = (e.target as HTMLInputElement).value; sel!.max = v === '' ? undefined : +v; touch(); }} /></div>
             </div>
           {/if}
-          {#if sel.type !== 'signature'}
+          {#if sel.type !== 'signature' && sel.type !== 'checkbox'}
             <div class="grid2">
               <div class="field"><label for="ffs">Font size (pt, auto if empty)</label><input id="ffs" type="number" min="4" max="40" value={sel.font_size ?? ''} oninput={(e) => { const v = (e.target as HTMLInputElement).value; sel!.font_size = v === '' ? undefined : +v; touch(); }} /></div>
               <div class="field"><label for="fph">Placeholder</label><input id="fph" value={sel.placeholder ?? ''} oninput={(e) => { sel!.placeholder = (e.target as HTMLInputElement).value || undefined; touch(); }} /></div>
@@ -500,10 +509,10 @@
           <label for="template-category">Category</label>
           <select id="template-category" bind:value={t.category} onchange={touch}>
             <option value="standard">Standard</option>
-            <option value="handout">Hand-out log</option>
+            <option value="handout">Continuous</option>
           </select>
           {#if t.category === 'handout'}
-            <p class="small muted">Signers can add unsigned entries after completion. Use an optional section for each hand-out.</p>
+            <p class="small muted">Signers can fill in further sections after completion, for example one optional section per hand-out. Once every section is signed, they continue on a new document.</p>
           {/if}
         </div>
         <div class="field"><label for="tv">Valid for (days, empty = forever)</label>

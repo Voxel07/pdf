@@ -3,6 +3,7 @@
   import { admin, type ActivityEntry } from '../../lib/api';
   import { route } from '../../lib/router.svelte';
   import ActivityList from './ActivityList.svelte';
+  import { attempt } from '../../lib/toast.svelte';
 
   const PAGE = 100;
   let entries = $state<ActivityEntry[]>([]);
@@ -86,5 +87,5 @@
 {#if error}<div class="error">{error}</div>{/if}
 <div class="card">
   <ActivityList {entries} />
-  {#if more}<div class="row" style="margin-top:10px"><button onclick={older}>Load older entries</button></div>{/if}
+  {#if more}<div class="row" style="margin-top:10px"><button onclick={() => attempt(older)}>Load older entries</button></div>{/if}
 </div>

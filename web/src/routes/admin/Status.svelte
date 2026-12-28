@@ -2,6 +2,7 @@
   import { onMount } from 'svelte';
   import { admin, fmtDateTime, type ActivityEntry } from '../../lib/api';
   import ActivityList from './ActivityList.svelte';
+  import { attempt } from '../../lib/toast.svelte';
 
   type Connection = {
     status: 'connected' | 'unavailable' | 'disabled';
@@ -21,17 +22,18 @@
       data = await admin.get('/status');
     } catch (err) {
       error = (err as Error).message;
+      throw err;
     } finally {
       checking = false;
     }
   }
 
-  onMount(() => { void refresh(); });
+  onMount(() => { refresh().catch(() => {}); });
 </script>
 
 <div class="row">
   <h1 class="grow">Status</h1>
-  <button onclick={refresh} disabled={checking}>{checking ? 'Checking…' : 'Refresh'}</button>
+  <button onclick={() => attempt(refresh, 'Status refreshed')} disabled={checking}>{checking ? 'Checking…' : 'Refresh'}</button>
 </div>
 
 {#if error}<p class="error" role="alert">{error}</p>{/if}

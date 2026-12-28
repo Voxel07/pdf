@@ -1,3 +1,5 @@
+import { raiseToasts } from './toast.svelte';
+
 /** Native modality traps focus, supports Escape, and returns focus to the opener. */
 export const modal = (onclose: () => void) => (dialog: HTMLDialogElement) => {
   const opener = document.activeElement instanceof HTMLElement ? document.activeElement : null;
@@ -10,6 +12,7 @@ export const modal = (onclose: () => void) => (dialog: HTMLDialogElement) => {
   dialog.addEventListener('cancel', cancel);
   dialog.addEventListener('click', backdrop);
   dialog.showModal();
+  raiseToasts();
   return () => {
     dialog.removeEventListener('cancel', cancel);
     dialog.removeEventListener('click', backdrop);

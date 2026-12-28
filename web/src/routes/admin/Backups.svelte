@@ -1,5 +1,6 @@
 <script lang="ts">
   import TimeInput from '../../lib/TimeInput.svelte';
+  import { attempt, errorText, toast, toastError } from '../../lib/toast.svelte';
   import { admin, adminDownload, fmtDateTime } from '../../lib/api';
 
   interface Config { enabled: boolean; dir: string; start_time: string; interval_hours: number; keep: number }
@@ -10,7 +11,6 @@
   let every = $state(1);
   let saving = $state(false);
   let running = $state(false);
-  let msg = $state('');
   let error = $state('');
 
   async function load() {
@@ -24,16 +24,16 @@
       every = cfg!.interval_hours;
     }
   }
-  load();
+  load().catch(toastError);
 
   async function save(e: SubmitEvent) {
     e.preventDefault();
     saving = true;
-    error = msg = '';
+    error = '';
     try {
       cfg!.interval_hours = unit === 'days' ? every * 24 : every;
       await admin.put('/backup/config', cfg);
-      msg = 'Saved';
+      toast('Backup schedule saved');
       await load();
     } catch (err) {
       error = err instanceof Error ? err.message : String(err);
@@ -44,11 +44,11 @@
 
   async function runNow() {
     running = true;
-    error = msg = '';
+    error = '';
     try {
       const s = await admin.post('/backup/run');
-      if (s.last_ok) msg = `Backup written: ${s.last_file} (app paused ${s.last_pause_ms} ms)`;
-      else error = s.last_error;
+      if (s.last_ok) toast(`Backup written: ${s.last_file} (app paused ${s.last_pause_ms} ms)`);
+      else toast(error = s.last_error, 'error');
       await load();
     } catch (err) {
       error = err instanceof Error ? err.message : String(err);
@@ -59,8 +59,7 @@
 
   async function remove(name: string) {
     if (!confirm(`Delete ${name}?`)) return;
-    await admin.del(`/backup/files/${encodeURIComponent(name)}`);
-    await load();
+    if (await attempt(() => admin.del(`/backup/files/${encodeURIComponent(name)}`), `Deleted ${name}`)) await load();
   }
 
   const size = (n?: number) => (n == null ? '—' : n > 1e6 ? `${(n / 1e6).toFixed(1)} MB` : `${Math.ceil(n / 1e3)} kB`);
@@ -98,7 +97,6 @@
       <button type="button" onclick={runNow} disabled={running || data.running}>{running || data.running ? 'Backing up…' : 'Back up now'}</button>
       {#if data.status.next_run_at && cfg.enabled}<span class="muted small">Next run: {fmtDateTime(data.status.next_run_at)}</span>{/if}
     </div>
-    {#if msg}<div class="success">{msg}</div>{/if}
     {#if error}<div class="error">{error}</div>{/if}
   </form>
 
@@ -128,7 +126,7 @@
             <tr>
               <td><code>{f.name}</code></td><td data-label="Size">{size(f.size)}</td><td data-label="Created">{fmtDateTime(f.modified)}</td>
               <td style="text-align:right">
-                <button class="small" onclick={() => adminDownload(`/backup/files/${encodeURIComponent(f.name)}`, f.name)}>Download</button>
+                <button class="small" onclick={() => attempt(() => adminDownload(`/backup/files/${encodeURIComponent(f.name)}`, f.name))}>Download</button>
                 <button class="small ghost" onclick={() => remove(f.name)}>🗑</button>
               </td>
             </tr>

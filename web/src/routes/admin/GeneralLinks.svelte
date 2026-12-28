@@ -2,6 +2,7 @@
   import { modal } from '../../lib/modal';
   import { admin, copy, downloadBlob, fmtDate } from '../../lib/api';
   import DateInput from '../../lib/DateInput.svelte';
+  import { attempt, errorText, toast, toastError } from '../../lib/toast.svelte';
 
   let { templateId, templateName }: { templateId: string; templateName: string } = $props();
 
@@ -14,30 +15,31 @@
   let qrFor = $state<Link | null>(null);
 
   const load = async () => (links = await admin.get(`/templates/${templateId}/links`));
-  load();
+  load().catch(toastError);
 
   async function create(e: SubmitEvent) {
     e.preventDefault();
     error = '';
     try {
       const l = await admin.post<Link>(`/templates/${templateId}/links`, { label, expires_at: expires });
+      toast('Link created');
       label = expires = '';
       await load();
       qrFor = l;
     } catch (err) {
-      error = err instanceof Error ? err.message : String(err);
+      error = errorText(err);
+      toastError(err);
     }
   }
 
   async function toggle(l: Link) {
-    await admin.put(`/links/${l.id}`, { active: !l.active });
-    await load();
+    const done = l.active ? 'Link disabled' : 'Link enabled';
+    if (await attempt(() => admin.put(`/links/${l.id}`, { active: !l.active }), done)) await load();
   }
 
   async function remove(l: Link) {
     if (!confirm('Delete this link? Printed QR codes stop working. Signed documents are kept.')) return;
-    await admin.del(`/links/${l.id}`);
-    await load();
+    if (await attempt(() => admin.del(`/links/${l.id}`), 'Link deleted')) await load();
   }
 
   const qrUrl = (l: Link) => `/api/admin/links/${l.id}/qr.svg`;
@@ -63,7 +65,7 @@
   async function printPoster(l: Link) {
     const svg = await (await admin.blob(`/links/${l.id}/qr.svg`)).text();
     const w = window.open('', '_blank');
-    if (!w) return;
+    if (!w) return toast('The browser blocked the poster tab. Allow pop-ups for this site and try again.', 'error');
     const esc = (s: string) => s.replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' })[c]!);
     w.document.write(`<!doctype html><meta charset="utf-8"><title>${esc(templateName)}</title>
       <style>body{font-family:system-ui,sans-serif;text-align:center;margin:40px}h1{font-size:34px;margin:0 0 8px}
@@ -110,9 +112,9 @@
       <img src={qrUrl(qrFor)} alt="QR code" style="width:300px;max-width:100%;height:auto;margin:12px auto;display:block" />
       <input readonly value={qrFor.url} />
       <div class="row" style="margin-top:12px;justify-content:center">
-        <button class="primary" onclick={() => printPoster(qrFor!)}>Print poster</button>
-        <button onclick={() => downloadPng(qrFor!)}>PNG</button>
-        <button onclick={() => downloadSvg(qrFor!)}>SVG</button>
+        <button class="primary" onclick={() => attempt(() => printPoster(qrFor!))}>Print poster</button>
+        <button onclick={() => attempt(() => downloadPng(qrFor!))}>PNG</button>
+        <button onclick={() => attempt(() => downloadSvg(qrFor!))}>SVG</button>
         <button onclick={() => copy(qrFor!.url)}>Copy link</button>
       </div>
   </dialog>

@@ -2,8 +2,9 @@
 
 A self-hosted alternative to DocuSeal, built for Discord communities.
 
-* **Templates:** upload a PDF and drag fields onto it: text, date, number, select (fixed list) and hand-drawn signatures. A new template can start as a copy of an existing one (PDF, fields, sections, settings), e.g. for next year's form.
-* **Sections:** a form is split into sections that lock when signed. Required sections must be filled at the first signing. Templates in the **Hand-out log** category let signers add optional sections from the same link after completion.
+* **Templates:** upload a PDF and drag fields onto it: text, date, number, select (fixed list), checkbox and hand-drawn signatures. A new template can start as a copy of an existing one (PDF, fields, sections, settings), e.g. for next year's form.
+* **Sections:** a form is split into sections that lock when signed. Required sections must be filled at the first signing. Templates in the **Continuous** category let signers add optional sections from the same link after completion. Once every section is signed, they continue on a new document.
+* **Signing:** signers fill in text boxes, then see the finished PDF and accept it. A toggle on the signing page switches to typing directly on the PDF, where the document is signed without the extra review step.
 * **Name check:** signing links are random tokens. Opening one also requires the signer's registered full name. Matching ignores case, accents and ü/ue-style spellings. After 10 wrong names (configurable) the link is locked. The name is not secret, so this is a check on top of the link, not an independent authentication factor: whoever holds the link and knows the name can sign.
 * **Validity:** a template can be valid for N days (for example 365 for an event waiver). The bot asks for a new signature only when no valid document exists.
 * **Lightweight storage:** SQLite. Values are stored as text and signatures as small PNGs. PDFs are rebuilt on demand, with an audit page listing every signing round (time, IP, user agent, name check).
@@ -147,7 +148,7 @@ The calendar service stores its data in `calendar.sqlite` in the calendar volume
 
 **Event waiver:** create a template with slug `event-waiver` and set *Valid for* to 365 days. Use one required section with the fields Name (autofill: registered name), Date and Signature.
 
-**Equipment:** set the template's slug to `equipment`, choose the **Hand-out log** category, and leave validity empty for a log that never expires. Use a required **Recipient** section and one optional section per hand-out. For each optional section, add item, quantity, date, and signature fields. Use **Sections → Repeat below…** to copy a row down the page. The recipient signs the required section and the first hand-out, then reopens the same link for each later hand-out. Staff can also open **Add hand-out entry** from the completed document. Each submitted row locks and gets its own audit entry. Existing templates start in the **Standard** category after upgrading. Set existing equipment templates to **Hand-out log** to continue them.
+**Equipment:** set the template's slug to `equipment`, choose the **Continuous** category, and leave validity empty for a log that never expires. Use a required **Recipient** section and one optional section per hand-out. For each optional section, add item, quantity, date, and signature fields. Use **Sections → Repeat below…** to copy a row down the page. The recipient signs the required section and the first hand-out, then reopens the same link for each later hand-out. Staff can also open **Continue document** from the completed document. When every row is signed, opening the QR link, `!equipment`, or **Continue on a new document** on the signing page starts the next form. The full one stays valid. Each submitted row locks and gets its own audit entry. Existing templates start in the **Standard** category after upgrading. Set existing equipment templates to **Continuous** to continue them.
 
 ### General links / QR codes
 
@@ -157,7 +158,7 @@ In the template editor, **General links & QR codes → Create link**, then **QR*
 2. A registered person with that name and zip code: they continue as that person.
 3. Nobody with that name and zip code: a new person is created. Each client can create at most 10 new people per 10 minutes.
 4. A person with that name but no zip code on file also counts as no match: the signer is added as a new person and does not see the existing person's documents. The People page marks the existing one with *same name · no zip!*. If both are the same person, merge the new entry into the existing one under **People**. The merged person keeps the zip code.
-5. A valid signature shows "You're all set". If a hand-out log still has unsigned entries, the signer can open it and submit another entry. On a shared tablet, *Done - next person* resets the page.
+5. A valid signature shows "You're all set". Continuous documents skip this: the signer opens the document with unsigned entries, or a new one when all are signed. On a shared tablet, *Done - next person* resets the page.
 
 The signing page opened from a QR link uses a temporary `qr-…` address that ends with the two-hour signing session. It never shows the person's personal signing link.
 

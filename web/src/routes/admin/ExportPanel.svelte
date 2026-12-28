@@ -2,6 +2,7 @@
   import { onDestroy } from 'svelte';
   import { admin, adminFetch, downloadBlob, type Template } from '../../lib/api';
   import { session, isAdmin } from '../../lib/session.svelte';
+  import { errorText, toast } from '../../lib/toast.svelte';
 
   let { showDir = false }: { showDir?: boolean } = $props();
 
@@ -24,8 +25,8 @@
   let dir = $state('');
   let job = $state<ExportJob | null>(null);
   let downloading = $state(false);
-  let msg = $state('');
   let error = $state('');
+  const fail = (text: string) => toast((error = text), 'error');
 
   admin.get<Template[]>('/templates?archived=true').then((t) => (templates = t));
 
@@ -36,12 +37,13 @@
 
   async function start(kind: 'disk' | 'zip') {
     clearTimeout(timer);
-    msg = error = '';
+    error = '';
     try {
       job = await admin.post<ExportJob>('/export/jobs', { kind, dir: kind === 'disk' ? dir || null : null, template_id: templateId || null });
+      toast('Export started');
       poll();
     } catch (e) {
-      error = e instanceof Error ? e.message : String(e);
+      fail(errorText(e));
     }
   }
 
@@ -50,7 +52,7 @@
     try {
       job = await admin.get<ExportJob>(`/export/jobs/${job.id}`);
     } catch (e) {
-      error = e instanceof Error ? e.message : String(e);
+      fail(errorText(e));
       return;
     }
     if (job.running) {
@@ -58,21 +60,20 @@
       return;
     }
     if (job.error) {
-      error = job.error;
+      fail(job.error);
       return;
     }
     const r = job.report!;
-    if (r.failed.length) error = `${r.failed.length} document(s) could not be rendered: ${r.failed.join(', ')}`;
+    if (r.failed.length) fail(`${r.failed.length} document(s) could not be rendered: ${r.failed.join(', ')}` + (job.kind === 'zip' ? ' (also listed in FAILED.txt)' : ''));
     if (job.kind === 'disk') {
-      msg = `Wrote ${r.written} PDFs to ${r.dir}`;
+      toast(`Wrote ${r.written} PDFs to ${r.dir}`);
     } else if (job.ready) {
       downloading = true;
       try {
         const f = await adminFetch(`/export/jobs/${job.id}/download`, job.filename ?? 'signatures.zip');
         await downloadBlob(f.blob, f.filename);
-        msg = `Downloaded ${r.written} PDFs as ${f.filename}` + (r.failed.length ? ' (the missing ones are listed in FAILED.txt)' : '');
       } catch (e) {
-        error = e instanceof Error ? e.message : String(e);
+        fail(errorText(e));
       } finally {
         downloading = false;
       }
@@ -110,6 +111,5 @@
     </div>
     <div class="small muted" style="margin-top:4px">{status}{job.template_name ? ` · ${job.template_name}` : ''}</div>
   {/if}
-  {#if msg}<div class="success">{msg}</div>{/if}
   {#if error}<div class="error">{error}</div>{/if}
 </div>

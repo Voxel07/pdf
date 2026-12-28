@@ -3,6 +3,8 @@
   import PdfPreview from '../../lib/PdfPreview.svelte';
   import { navigate } from '../../lib/router.svelte';
   import { isAdmin } from '../../lib/session.svelte';
+  import { deleteDocument } from '../../lib/delete-document';
+  import { attempt, errorText } from '../../lib/toast.svelte';
 
   let { id }: { id: string } = $props();
   let s = $state<any>(null);
@@ -14,29 +16,21 @@
     try {
       s = await admin.get(`/submissions/${id}`);
     } catch (e) {
-      error = String(e);
+      error = errorText(e);
     }
   }
   load();
 
-  async function act(path: string, confirmMsg?: string) {
+  async function act(path: string, done: string, confirmMsg?: string) {
     if (confirmMsg && !confirm(confirmMsg)) return;
-    await admin.post(`/submissions/${id}/${path}`);
-    await load();
+    if (await attempt(() => admin.post(`/submissions/${id}/${path}`), done)) await load();
   }
 
   async function remove() {
-    if (deleting || !confirm(`Permanently delete the "${s.template_name}" submission for ${s.person_name}, including its values, signatures, signing link, and audit trail?`)) return;
+    if (deleting) return;
     deleting = true;
-    error = '';
-    try {
-      await admin.del(`/submissions/${id}`);
-      navigate('/admin/submissions');
-    } catch (err) {
-      error = err instanceof Error ? err.message : String(err);
-    } finally {
-      deleting = false;
-    }
+    if (await deleteDocument(s)) navigate('/admin/submissions');
+    deleting = false;
   }
 
   const sectionName = (sid: number) => s?.sections.find((x: any) => x.id === sid)?.name ?? `#${sid}`;
@@ -65,15 +59,15 @@
       </div>
     </div>
     <div class="row">
-      {#if s.can_add_handout_entries}<a class="btn" href={s.url}>Add hand-out entry</a>{/if}
+      {#if s.can_add_handout_entries}<a class="btn" href={s.url}>Continue document</a>{/if}
       <button class="primary" onclick={() => (previewing = true)}>👁 Preview PDF</button>
-      <button onclick={() => adminDownload(`/submissions/${id}/pdf`, 'document.pdf')}>⬇ Download PDF</button>
+      <button onclick={() => attempt(() => adminDownload(`/submissions/${id}/pdf`, 'document.pdf'))}>⬇ Download PDF</button>
       <a class="btn" href="/admin/persons?q={encodeURIComponent(s.person_name)}">Person</a>
       <span class="spacer"></span>
-      {#if s.locked}<button onclick={() => act('reset-lock')}>Unlock link</button>{/if}
-      <button onclick={() => act('rotate-token', 'Generate a new link? The old link stops working.')}>New link</button>
-      {#if s.status !== 'revoked'}<button class="danger" onclick={() => act('revoke', 'Revoke this document? It will no longer count as valid.')}>Revoke</button>{/if}
-      {#if isAdmin()}<button class="danger" onclick={remove} disabled={deleting}>{deleting ? 'Deleting…' : 'Delete submission'}</button>{/if}
+      {#if s.locked}<button onclick={() => act('reset-lock', 'Link unlocked')}>Unlock link</button>{/if}
+      <button onclick={() => act('rotate-token', 'New signing link created', 'Generate a new link? The old link stops working.')}>New link</button>
+      {#if s.status !== 'revoked'}<button class="danger" onclick={() => act('revoke', 'Document revoked', 'Revoke this document? It will no longer count as valid.')}>Revoke</button>{/if}
+      {#if isAdmin()}<button class="danger" onclick={remove} disabled={deleting}>{deleting ? 'Deleting…' : 'Delete document'}</button>{/if}
     </div>
   </div>
 

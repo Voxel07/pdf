@@ -15,6 +15,8 @@ pub enum DrawValue {
     Text(String),
     /// Encoded image (PNG/JPEG/...), drawn fitted & centered into the field box.
     Image(Vec<u8>),
+    /// A check mark, drawn fitted & centered into the field box.
+    Check,
 }
 
 pub struct DrawItem {
@@ -168,6 +170,7 @@ pub fn render(template: &Document, items: &[DrawItem], audit: Option<&[AuditLine
                 DrawValue::Text(text) => {
                     content.push_str(&text_box(text, bx, by, bw, bh, fld.font_size));
                 }
+                DrawValue::Check => content.push_str(&check_mark(bx, by, bw, bh)),
                 DrawValue::Image(bytes) => {
                     let Ok((xobj, iw, ih)) = image_xobject(&mut doc, bytes) else {
                         tracing::warn!("skipping undecodable image for field {}", fld.id);
@@ -511,6 +514,17 @@ fn text_box(text: &str, x: f64, y: f64, w: f64, h: f64, font_size: Option<f32>) 
     s
 }
 
+/// Content-stream snippet drawing a check mark as lines, since Helvetica has no such glyph.
+fn check_mark(x: f64, y: f64, w: f64, h: f64) -> String {
+    let side = w.min(h) * 0.8;
+    let (x, y) = (x + (w - side) / 2.0, y + (h - side) / 2.0);
+    let point = |px: f64, py: f64| format!("{} {}", n(x + px * side), n(y + py * side));
+    format!(
+        "q 0 0 0 RG {} w 1 J 1 j {} m {} l {} l S Q\n",
+        n(side * 0.13), point(0.08, 0.48), point(0.38, 0.15), point(0.92, 0.85)
+    )
+}
+
 // ---------------------------------------------------------------------------------------
 // Audit pages
 
@@ -780,6 +794,7 @@ pub(crate) mod tests {
         let items = vec![
             DrawItem { field: f1, value: DrawValue::Text("Jürgen Müller – 42 €".into()) },
             DrawItem { field: f2, value: DrawValue::Image(png) },
+            DrawItem { field: field(FieldKind::Checkbox), value: DrawValue::Check },
         ];
         let audit = vec![AuditLine::Title("Audit".into()), AuditLine::Kv("Key".into(), "Value".into())];
         let out = render(&load(&pdf).unwrap(), &items, Some(&audit)).unwrap();

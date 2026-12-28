@@ -2,6 +2,7 @@
   import { onDestroy } from 'svelte';
   import { admin, fmtDateTime } from '../../lib/api';
   import ExportPanel from './ExportPanel.svelte';
+  import { errorText, toast, toastError } from '../../lib/toast.svelte';
 
   interface ImportReport {
     templates_created: number;
@@ -46,8 +47,10 @@
 
   async function poll() {
     clearTimeout(timer);
+    const wasRunning = progress?.running;
     try {
       progress = await admin.get<ImportProgress>('/docuseal/import');
+      if (wasRunning && !progress.running) toast(progress.error ?? 'Import finished', progress.error ? 'error' : 'ok');
     } catch (err) {
       error = err instanceof Error ? err.message : String(err);
     }
@@ -63,8 +66,10 @@
     try {
       templates = await admin.post('/docuseal/templates', { base_url: baseUrl, api_key: apiKey });
       picked = Object.fromEntries(templates!.map((t) => [t.id, true]));
+      toast(`Found ${templates!.length} template(s)`);
     } catch (err) {
-      error = err instanceof Error ? err.message : String(err);
+      error = errorText(err);
+      toastError(err);
     } finally {
       loading = false;
     }
@@ -80,9 +85,11 @@
         include_submissions: includeSubmissions,
         save_originals: saveOriginals,
       });
+      toast('Import started');
       poll();
     } catch (err) {
-      error = err instanceof Error ? err.message : String(err);
+      error = errorText(err);
+      toastError(err);
     }
   }
 
