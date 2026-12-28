@@ -202,6 +202,7 @@ async fn build_form(st: &AppState, sub: &Submission) -> AppResult<Value> {
             "name": t.name,
             "description": t.description,
             "page_count": t.page_count,
+            "pdf_sha256": t.pdf_sha256,
             "fields": t.fields,
             "sections": t.sections,
         },
@@ -248,6 +249,17 @@ async fn template_pdf(
 #[derive(Deserialize)]
 struct SubmitReq {
     values: HashMap<String, String>,
+    /// The PDF the signer was shown. Entries for another one are refused.
+    pdf_sha256: Option<String>,
+}
+
+impl SubmitReq {
+    fn check_pdf(&self, t: &Template) -> AppResult<()> {
+        match &self.pdf_sha256 {
+            Some(shown) if *shown != t.pdf_sha256 => Err(service::template_changed()),
+            _ => Ok(()),
+        }
+    }
 }
 
 fn client_ip(st: &AppState, headers: &HeaderMap, addr: SocketAddr) -> String {
@@ -273,6 +285,7 @@ async fn submit(
 ) -> AppResult<Json<Value>> {
     let (sub, session_hash) = session_submission_hash(&st, &token, &headers).await?;
     let t = get_template(&st.pool, &sub.template_id).await?;
+    req.check_pdf(&t)?;
     let person = get_person(&st.pool, &sub.person_id).await?;
     let ip = client_ip(&st, &headers, addr);
     let ua = headers.get(header::USER_AGENT).and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
@@ -306,6 +319,7 @@ async fn preview_pdf(
     let sub = session_submission(&st, &token, &headers).await?;
     limit_attempts(&st, "pdf", &client_ip(&st, &headers, addr), 60)?;
     let t = get_template(&st.pool, &sub.template_id).await?;
+    req.check_pdf(&t)?;
     let person = get_person(&st.pool, &sub.person_id).await?;
     Ok(pdf_response(preview_round(&st, &sub, &t, &person, &req.values).await?, "preview.pdf", true))
 }

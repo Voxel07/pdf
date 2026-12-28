@@ -195,12 +195,7 @@ pub async fn update_template(state: &AppState, id: &str, up: TemplateUpdate) -> 
     }
     // the saved template is checked as a whole: changing only the sections must not leave
     // fields pointing at a removed section
-    let signed: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM submissions s WHERE s.template_id = ? AND
-         (s.status = 'completed' OR EXISTS(SELECT 1 FROM rounds r WHERE r.submission_id = s.id)
-          OR EXISTS(SELECT 1 FROM field_values v WHERE v.submission_id = s.id)))"
-    ).bind(&t.id).fetch_one(&mut *tx).await?;
-    if signed {
+    if has_signed_documents(&mut *tx, &t.id).await? {
         // New fields belong in new sections: changing membership of an existing section
         // changes what its stored signing round says was signed.
         let changed = original.fields.iter().any(|f| !t.fields.contains(f))
@@ -229,6 +224,66 @@ pub async fn update_template(state: &AppState, id: &str, up: TemplateUpdate) -> 
     .execute(&mut *tx)
     .await?;
     tx.commit().await?;
+    get_template(&state.pool, &t.id).await
+}
+
+async fn has_signed_documents<'e>(ex: impl SqliteExecutor<'e>, template_id: &str) -> AppResult<bool> {
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM submissions s WHERE s.template_id = ? AND
+         (s.status = 'completed' OR EXISTS(SELECT 1 FROM rounds r WHERE r.submission_id = s.id)
+          OR EXISTS(SELECT 1 FROM field_values v WHERE v.submission_id = s.id)))"
+    ).bind(template_id).fetch_one(ex).await?)
+}
+
+/// Replaces the source PDF and keeps the fields where they are. Signed documents are rebuilt
+/// from this PDF, so a template that has any keeps the one that was signed.
+pub async fn replace_template_pdf(state: &AppState, id: &str, pdf_bytes: Vec<u8>) -> AppResult<Template> {
+    let sha256 = sha256_hex(&pdf_bytes);
+    let (pages, pdf_bytes) = state.blocking(move || (pdf::page_count(&pdf_bytes), pdf_bytes)).await?;
+    let pages = pages.map_err(|e| AppError::bad_request(format!("{e:#}")))?;
+    if pages == 0 {
+        return Err(AppError::bad_request("PDF has no pages"));
+    }
+    // A backup copies the PDFs after its database snapshot. One that starts later waits for
+    // this request at the write gate.
+    if state.backup_running.try_lock().is_err() {
+        return Err(AppError::conflict("backup_running", "a backup is running - please try again in a moment"));
+    }
+    let mut tx = begin_write(&state.pool).await?;
+    let mut t = get_template(&mut *tx, id).await?;
+    if state.import.lock().unwrap().running {
+        return Err(AppError::conflict("import_running", "a DocuSeal import is running - please try again when it is done"));
+    }
+    if has_signed_documents(&mut *tx, &t.id).await? {
+        return Err(AppError::conflict("template_signed", "This template has signed documents, which keep their PDF. Copy the template to use a new PDF."));
+    }
+    if let Some(f) = t.fields.iter().find(|f| f.page as usize >= pages) {
+        return Err(AppError::bad_request(format!(
+            "the new PDF has {pages} page(s), but the field '{}' is on page {}. Delete the fields on missing pages and save first",
+            f.name, f.page + 1
+        )));
+    }
+    t.page_count = pages as i64;
+    validate_template(&t)?;
+    // Without its source, a later import does not add documents signed on the original PDF.
+    sqlx::query("UPDATE templates SET pdf_sha256 = ?, page_count = ?, source = NULL, updated_at = ? WHERE id = ?")
+        .bind(&sha256).bind(t.page_count).bind(now()).bind(&t.id).execute(&mut *tx).await?;
+
+    let path = state.template_pdf_path(&t.id);
+    let new_path = path.with_extension("pdf.new");
+    let previous = template_pdf(state, &t.id).await?;
+    let written = async {
+        tokio::fs::write(&new_path, &pdf_bytes).await?;
+        tokio::fs::rename(&new_path, &path).await
+    }.await;
+    if let Err(e) = written {
+        let _ = tokio::fs::remove_file(&new_path).await;
+        return Err(e.into());
+    }
+    if let Err(e) = tx.commit().await {
+        tokio::fs::write(&path, previous).await?;
+        return Err(e.into());
+    }
     get_template(&state.pool, &t.id).await
 }
 
@@ -939,6 +994,10 @@ pub async fn preview_round(
     Ok(state.blocking(move || pdf::render(&template_doc, &items, None)).await??)
 }
 
+pub fn template_changed() -> AppError {
+    AppError::conflict("template_changed", "this template changed; reload the document before submitting")
+}
+
 /// Validates and stores a round of values from the signer.
 ///
 /// Input is validated against a snapshot first (so images are decoded outside the write
@@ -982,8 +1041,8 @@ pub async fn submit_round(
     let values = load_value_metadata(&mut *tx, &cur.id).await?;
     let rounds = load_rounds(&mut *tx, &cur.id).await?;
     let current_template = get_template(&mut *tx, &cur.template_id).await?;
-    if current_template.fields != t.fields || current_template.sections != t.sections {
-        return Err(AppError::conflict("template_changed", "this template changed; reload the document before submitting"));
+    if current_template.fields != t.fields || current_template.sections != t.sections || current_template.pdf_sha256 != t.pdf_sha256 {
+        return Err(template_changed());
     }
     check_round(&current_template, &cur, &done_sections(&current_template, &values, &rounds), &touched)?;
 

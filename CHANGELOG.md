@@ -17,6 +17,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Every action in the admin UI and on the signing page shows an alert in the top right corner with its result.
 - Admins can delete a document directly in the **Documents** list.
 - `POST /api/public/s/{token}/preview.pdf` renders entries without storing them, and `POST /api/public/s/{token}/continue` opens the next document of a continuous template.
+- The template editor can download a template's original PDF and replace it. The fields stay where they are. A template with signed documents keeps its PDF; the editor then offers a copy with the new one. Someone who is signing while the PDF is replaced sees the new version before they can sign.
 
 ### Changed
 

@@ -33,7 +33,7 @@ pub fn router() -> Router<AppState> {
         .route("/templates", get(templates).post(upload_template))
         .route("/templates/{id}", get(template).put(update).delete(archive_template))
         .route("/templates/{id}/permanent", delete(delete_template))
-        .route("/templates/{id}/pdf", get(template_pdf))
+        .route("/templates/{id}/pdf", get(template_pdf).put(replace_pdf))
         .route("/templates/{id}/preview.pdf", get(preview_pdf))
         .route("/templates/{id}/links", get(links).post(create_link))
         .route("/links/{id}", axum::routing::put(update_link).delete(delete_link))
@@ -125,7 +125,8 @@ async fn templates(_u: Staff, State(st): State<AppState>, Query(q): Query<ListQu
     Ok(Json(json!(out)))
 }
 
-async fn upload_template(Staff(u): Staff, State(st): State<AppState>, mut mp: Multipart) -> AppResult<Json<Template>> {
+/// The `file` of an upload form and its name: the `name` field, or else the file name.
+async fn read_upload(mut mp: Multipart) -> AppResult<(Option<String>, Vec<u8>)> {
     let mut name = None;
     let mut pdf_bytes = None;
     while let Some(field) = mp.next_field().await.map_err(|e| AppError::bad_request(e.to_string()))? {
@@ -142,7 +143,11 @@ async fn upload_template(Staff(u): Staff, State(st): State<AppState>, mut mp: Mu
             _ => {}
         }
     }
-    let pdf_bytes = pdf_bytes.ok_or_else(|| AppError::bad_request("missing file"))?;
+    Ok((name, pdf_bytes.ok_or_else(|| AppError::bad_request("missing file"))?))
+}
+
+async fn upload_template(Staff(u): Staff, State(st): State<AppState>, mp: Multipart) -> AppResult<Json<Template>> {
+    let (name, pdf_bytes) = read_upload(mp).await?;
     let name = name.filter(|n| !n.trim().is_empty()).unwrap_or_else(|| "Untitled".into());
     let t = create_template(&st, name.trim(), &pdf_bytes, vec![], vec![], None).await?;
     activity::info(&st.pool, "template", Some(u.username.as_str()), format!("template '{}' uploaded ({} pages)", t.name, t.page_count)).await;
@@ -219,6 +224,13 @@ async fn reset_data(_u: AdminUser, State(st): State<AppState>, Json(req): Json<R
 async fn template_pdf(_u: Staff, State(st): State<AppState>, Path(id): Path<String>) -> AppResult<Response> {
     let t = get_template(&st.pool, &id).await?;
     Ok(pdf_response(service::template_pdf(&st, &t.id).await?, &format!("{}.pdf", t.slug), true))
+}
+
+async fn replace_pdf(Staff(u): Staff, State(st): State<AppState>, Path(id): Path<String>, mp: Multipart) -> AppResult<Json<Template>> {
+    let (_, pdf_bytes) = read_upload(mp).await?;
+    let t = replace_template_pdf(&st, &id, pdf_bytes).await?;
+    activity::info(&st.pool, "template", Some(u.username.as_str()), format!("PDF of template '{}' replaced ({} pages)", t.name, t.page_count)).await;
+    Ok(Json(t))
 }
 
 /// Renders the template with sample values so positions can be checked.

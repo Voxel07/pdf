@@ -1,6 +1,6 @@
 <script lang="ts">
-  import { onDestroy, tick } from 'svelte';
-  import { admin, adminFetch, ApiError, randomId, type Field, type FieldKind, type Section, type Template } from '../../lib/api';
+  import { onDestroy, tick, untrack } from 'svelte';
+  import { admin, adminDownload, adminFetch, ApiError, randomId, type Field, type FieldKind, type Section, type Template } from '../../lib/api';
   import { openPdf, type PdfDoc } from '../../lib/pdf';
   import { guardLeaving, navigate } from '../../lib/router.svelte';
   import { isAdmin } from '../../lib/session.svelte';
@@ -68,10 +68,7 @@
 
   $effect(() => {
     const templateId = id;
-    const abort = new AbortController();
-    let task: Awaited<ReturnType<typeof openPdf>> | null = null;
     let closed = false;
-    doc = null;
     t = null;
     error = '';
     (async () => {
@@ -81,6 +78,20 @@
       rememberLayout(template);
       layoutLocked = false;
       currentSection = template.sections[0]?.id ?? 0;
+    })().catch((e) => { if (!closed) error = String(e); });
+    return () => { closed = true; };
+  });
+
+  // Loads the PDF with the template and again once it is replaced, but not on every save.
+  const pdfKey = $derived(t && `${t.id} ${t.pdf_sha256}`);
+  $effect(() => {
+    doc = null;
+    if (!pdfKey) return;
+    const templateId = untrack(() => t!.id);
+    const abort = new AbortController();
+    let task: Awaited<ReturnType<typeof openPdf>> | null = null;
+    let closed = false;
+    (async () => {
       task = await openPdf(`/api/admin/templates/${templateId}/pdf`, {}, abort.signal);
       if (closed) { await task.destroy(); return; }
       const loaded = await task.promise;
@@ -336,6 +347,48 @@
     }
   }
 
+  let replacing = $state(false);
+  let pdfInput = $state<HTMLInputElement>();
+
+  /** Puts a new PDF under the fields. A template with signed documents keeps its PDF, so a copy gets the new one. */
+  async function replacePdf() {
+    const file = pdfInput?.files?.[0];
+    if (!t || !file || replacing) return;
+    pdfInput!.value = ''; // the same file can be chosen again
+    if (!confirm(`Replace the PDF of "${t.name}" with "${file.name}"? The fields stay where they are. The current PDF is not kept, so download it first if you still need it.`)) return;
+    replacing = true;
+    error = '';
+    try {
+      const { page_count, pdf_sha256, source, updated_at } = await admin.replaceTemplatePdf(id, file);
+      Object.assign(t, { page_count, pdf_sha256, source, updated_at }); // unsaved edits stay
+      toast('PDF replaced. Check that the fields still fit.');
+    } catch (e) {
+      if (e instanceof ApiError && e.code === 'template_signed') await copyWithPdf(file);
+      else {
+        error = errorText(e);
+        toastError(e);
+      }
+    } finally {
+      replacing = false;
+    }
+  }
+
+  async function copyWithPdf(file: File) {
+    if (!t || !confirm(`"${t.name}" has signed documents, and they keep the PDF that was signed. Create a copy of the template with the new PDF instead?${dirty ? ' Your unsaved changes are not copied.' : ''}`)) return;
+    let copy: Template | null = null;
+    try {
+      copy = await admin.duplicateTemplate(id, `${t.name} (copy)`);
+      await admin.replaceTemplatePdf(copy.id, file);
+      toast(`Created "${copy.name}" with the new PDF`);
+      dirty = false; // already confirmed above
+      navigate(`/admin/templates/${copy.id}`);
+    } catch (e) {
+      if (copy) await admin.del(`/templates/${copy.id}`).catch(() => {});
+      error = errorText(e);
+      toastError(e);
+    }
+  }
+
   let removing = $state(false);
   async function removeTemplate(action: 'delete' | 'archive' | 'remove') {
     if (!t || removing) return;
@@ -534,6 +587,14 @@
         </div>
         <div class="field"><label for="tv">Valid for (days, empty = forever)</label>
           <input id="tv" type="number" min="1" value={t.validity_days ?? ''} oninput={(e) => { const v = (e.target as HTMLInputElement).value; t!.validity_days = v === '' ? null : +v; touch(); }} />
+        </div>
+        <div class="field">
+          <span class="small muted" id="pdf-actions">Original PDF ({t.page_count} {t.page_count === 1 ? 'page' : 'pages'}, without fields)</span>
+          <div class="row" role="group" aria-labelledby="pdf-actions" style="margin-top:4px">
+            <button class="small" onclick={() => adminDownload(`/templates/${id}/pdf`, 'template.pdf').catch(toastError)}>⬇ Download PDF</button>
+            <button class="small" disabled={replacing || saving} onclick={() => pdfInput?.click()}>{replacing ? 'Replacing…' : 'Replace PDF…'}</button>
+            <input type="file" accept="application/pdf" hidden bind:this={pdfInput} onchange={replacePdf} />
+          </div>
         </div>
         <div class="row">
           <button class="small" onclick={duplicateTemplate} title="Create a new template from this one (PDF, fields, sections, settings)">Copy as new template</button>

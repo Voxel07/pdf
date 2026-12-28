@@ -71,6 +71,11 @@ export const admin = {
   put: <T = any>(path: string, body: unknown) => adminReq<T>('PUT', path, body),
   del: <T = any>(path: string, body?: unknown) => adminReq<T>('DELETE', path, body),
   duplicateTemplate: (id: string, name?: string) => adminReq<Template>('POST', `/templates/${id}/duplicate`, name ? { name } : {}),
+  replaceTemplatePdf: (id: string, file: File) => {
+    const body = new FormData();
+    body.append('file', file);
+    return adminReq<Template>('PUT', `/templates/${id}/pdf`, body);
+  },
   blob: (path: string) => adminReq<Blob>('GET', path),
 };
 

@@ -302,8 +302,8 @@ async fn do_backup(state: &AppState, cfg: &BackupConfig) -> anyhow::Result<(Stri
     let pause_ms = pause_start.elapsed().as_millis() as u64;
     // ---- resumed
     snapshot?;
-    // Template PDFs are never rewritten (a new upload gets a new id), so the ones the
-    // snapshot references are copied after the pause instead of during it.
+    // Template PDFs are only replaced while no backup runs, so the ones the snapshot
+    // references are copied after the pause instead of during it.
     copy_template_pdfs(state, snapshot_dir).await?;
     // a CLI backup does not share the running server's gate, so check the copy is complete
     validate_snapshot(snapshot_dir).await.context("snapshot check")?;
@@ -347,14 +347,21 @@ async fn do_backup(state: &AppState, cfg: &BackupConfig) -> anyhow::Result<(Stri
 async fn copy_template_pdfs(state: &AppState, snapshot_dir: &Path) -> anyhow::Result<()> {
     let mut conn = SqliteConnectOptions::new().filename(snapshot_dir.join("pdfsign.db")).read_only(true).connect().await
         .context("opening the snapshot")?;
-    let ids: Vec<String> = sqlx::query_scalar("SELECT id FROM templates").fetch_all(&mut conn).await.context("reading templates")?;
+    let templates: Vec<(String, String)> = sqlx::query_as("SELECT id, pdf_sha256 FROM templates").fetch_all(&mut conn).await.context("reading templates")?;
     conn.close().await?;
-    for id in ids {
+    for (id, _) in &templates {
         anyhow::ensure!(uuid::Uuid::parse_str(&id).is_ok(), "invalid template id {id}");
         let name = format!("{id}.pdf");
         tokio::fs::copy(state.cfg.data_dir.join("templates").join(&name), snapshot_dir.join("templates").join(&name))
             .await
             .with_context(|| format!("copying template PDF {id} (deleted during the backup? retry)"))?;
+    }
+    // A CLI backup does not stop the server from replacing one. The write lock waits for a
+    // replacement that has already put its file in place.
+    let mut live = crate::service::begin_write(&state.pool).await.map_err(|e| anyhow::anyhow!(e.message))?;
+    for (id, sha256) in &templates {
+        let current: Option<String> = sqlx::query_scalar("SELECT pdf_sha256 FROM templates WHERE id = ?").bind(id).fetch_optional(&mut *live).await?;
+        anyhow::ensure!(current.is_none_or(|c| c == *sha256), "template PDF {id} was replaced during the backup - retry");
     }
     Ok(())
 }

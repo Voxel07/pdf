@@ -2,7 +2,7 @@
 
 A self-hosted alternative to DocuSeal, built for Discord communities.
 
-* **Templates:** upload a PDF and drag fields onto it: text, date, number, select (fixed list), checkbox and hand-drawn signatures. A new template can start as a copy of an existing one (PDF, fields, sections, settings), e.g. for next year's form.
+* **Templates:** upload a PDF and drag fields onto it: text, date, number, select (fixed list), checkbox and hand-drawn signatures. A new template can start as a copy of an existing one (PDF, fields, sections, settings), e.g. for next year's form. The original PDF can be downloaded, and replaced until a document is signed. After that, signed documents keep their PDF and a copy of the template gets the new one.
 * **Sections:** a form is split into sections that lock when signed. Required sections must be filled at the first signing. Templates in the **Continuous** category let signers add optional sections from the same link after completion. Once every section is signed, they continue on a new document.
 * **Signing:** signers fill in text boxes, then see the finished PDF and accept it. A toggle on the signing page switches to typing directly on the PDF, where the document is signed without the extra review step.
 * **Name check:** signing links are random tokens. Opening one also requires the signer's registered full name. Matching ignores case, accents and ü/ue-style spellings. After 10 wrong names (configurable) the link is locked. The name is not secret, so this is a check on top of the link, not an independent authentication factor: whoever holds the link and knows the name can sign.

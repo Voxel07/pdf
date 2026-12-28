@@ -1385,3 +1385,75 @@ async fn section_completion_metadata_omits_signature_blobs() {
     assert!(metadata.iter().all(|v| v.image.is_none() && v.value.is_empty()));
     assert_eq!(done_sections(&t, &values, &rounds), done_sections(&t, &metadata, &rounds));
 }
+
+#[tokio::test]
+async fn a_template_pdf_can_be_replaced_until_a_document_is_signed() {
+    use serde_json::json;
+    let e = env().await;
+    let st = &e.st;
+    let two_pages = crate::pdf::tests::many_page_pdf(2);
+    let one_page = crate::pdf::tests::blank_pdf();
+    let mut second = text_field("second", 0, 0.3);
+    second.page = 1;
+    let t = create_template(st, "Waiver", &two_pages, vec![text_field("name", 0, 0.1), second], vec![], Some("docuseal:1".into())).await.unwrap();
+    let cookie = login_session(st, "staff").await;
+    let (base, server) = http_app(st.clone()).await;
+    let client = reqwest::Client::new();
+    let url = format!("{base}/api/admin/templates/{}/pdf", t.id);
+    let put = |bytes: &[u8]| {
+        let mut body = b"--x\r\ncontent-disposition: form-data; name=\"file\"; filename=\"new.pdf\"\r\n\r\n".to_vec();
+        body.extend_from_slice(bytes);
+        body.extend_from_slice(b"\r\n--x--\r\n");
+        client.put(&url).header("cookie", &cookie).header("content-type", "multipart/form-data; boundary=x").body(body)
+    };
+    let error = |body: serde_json::Value| body["error"].as_str().unwrap().to_string();
+
+    // the raw PDF comes back unchanged; a refused replacement leaves it alone
+    for (bytes, reason) in [(&one_page[..], "'second' is on page 2"), (b"not a pdf", "PDF")] {
+        let res = put(bytes).send().await.unwrap();
+        assert_eq!(res.status(), 400);
+        let message = error(res.json().await.unwrap());
+        assert!(message.contains(reason), "{message}");
+    }
+    let running = st.backup_running.lock().await;
+    assert_eq!(put(&two_pages).send().await.unwrap().status(), 409);
+    drop(running);
+    assert_eq!(client.get(&url).header("cookie", &cookie).send().await.unwrap().bytes().await.unwrap(), two_pages);
+    let t = update_template(st, &t.id, serde_json::from_value(json!({"validity_days": null, "fields": [t.fields[0]]})).unwrap()).await.unwrap();
+
+    // a signer who has the old PDF open must look at the new one before signing
+    let p = create_person(&st.pool, "Anna Example", None, None).await.unwrap();
+    let (sub, _) = find_or_create_submission(&st.pool, &t, &p, false, None).await.unwrap();
+    let h = session(st, &sub).await;
+    st.template_document(&t.id, &t.pdf_sha256).await.unwrap();
+    let res = put(&one_page).send().await.unwrap();
+    assert_eq!(res.status(), 200);
+    let new: serde_json::Value = res.json().await.unwrap();
+    assert_eq!((new["page_count"].as_i64(), new["source"].as_str()), (Some(1), None));
+    assert_eq!(new["pdf_sha256"], sha256_hex(&one_page));
+    assert_eq!(new["fields"], json!(t.fields));
+    assert_eq!(std::fs::read(st.template_pdf_path(&t.id)).unwrap(), one_page);
+    assert_eq!(sign(st, &sub, &t, &p, &h, &[("name", "Anna")]).await.unwrap_err().code, "template_changed");
+    let unlocked: serde_json::Value = client.post(format!("{base}/api/public/s/{}/unlock", sub.token))
+        .json(&json!({"name": "Anna Example"})).send().await.unwrap().json().await.unwrap();
+    assert_eq!(unlocked["form"]["template"]["pdf_sha256"], new["pdf_sha256"]);
+    let send = |path: &str, sha: &serde_json::Value| client.post(format!("{base}/api/public/s/{}/{path}", sub.token))
+        .header("x-session", unlocked["session"].as_str().unwrap()).json(&json!({"values": {"name": "Anna"}, "pdf_sha256": sha}));
+    for path in ["preview.pdf", "submit"] {
+        let res = send(path, &json!(t.pdf_sha256)).send().await.unwrap();
+        assert_eq!(res.status(), 409, "{path}");
+    }
+    let preview = send("preview.pdf", &new["pdf_sha256"]).send().await.unwrap().bytes().await.unwrap();
+    assert_eq!(crate::pdf::page_count(&preview).unwrap(), 1);
+    assert_eq!(send("submit", &new["pdf_sha256"]).send().await.unwrap().status(), 200);
+
+    // from now on the signed document needs this PDF; a copy can get a new one
+    let res = put(&two_pages).send().await.unwrap();
+    assert_eq!(res.status(), 409);
+    assert_eq!(res.json::<serde_json::Value>().await.unwrap()["code"], "template_signed");
+    assert_eq!(std::fs::read(st.template_pdf_path(&t.id)).unwrap(), one_page);
+    let copy = duplicate_template(st, &t.id, None).await.unwrap();
+    assert_eq!(replace_template_pdf(st, &copy.id, two_pages.clone()).await.unwrap().page_count, 2);
+    assert_eq!(crate::backup::run_backup(st, "test").await.unwrap().last_ok, Some(true));
+    server.abort();
+}

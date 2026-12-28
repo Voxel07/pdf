@@ -152,11 +152,15 @@ impl AppState {
             }
         }
         let bytes = crate::service::template_pdf(self, template_id).await?;
-        let (doc, bytes) = self.blocking(move || -> anyhow::Result<_> {
+        let (doc, bytes, hash) = self.blocking(move || -> anyhow::Result<_> {
             let doc = crate::pdf::load(&bytes)?;
-            let bytes = crate::pdf::approximate_bytes(&doc) + 256;
-            Ok((Arc::new(doc), bytes))
+            let size = crate::pdf::approximate_bytes(&doc) + 256;
+            Ok((Arc::new(doc), size, crate::util::sha256_hex(&bytes)))
         }).await??;
+        // the PDF was replaced since the caller read the template
+        if hash != sha256 {
+            return Ok(doc);
+        }
         let mut cache = self.templates.lock().unwrap();
         cache.remove(template_id);
         if bytes <= TEMPLATE_CACHE_BYTES {

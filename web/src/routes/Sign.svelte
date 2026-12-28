@@ -14,7 +14,7 @@
   let { token }: { token: string } = $props();
 
   interface FormData {
-    template: { name: string; description: string; page_count: number; fields: Field[]; sections: Section[] };
+    template: { name: string; description: string; page_count: number; pdf_sha256: string; fields: Field[]; sections: Section[] };
     person_name: string;
     status: string;
     can_edit: boolean;
@@ -281,7 +281,28 @@
     reviewTask = null;
   }
 
+  /** The fields or the PDF changed while this was open: shows the new version, with the entries kept. */
+  async function reloadChanged() {
+    closeReview();
+    void pdfTask?.destroy().catch(() => {});
+    pdfTask = null;
+    doc = null;
+    if (originalUrl) URL.revokeObjectURL(originalUrl);
+    originalUrl = '';
+    try {
+      await loadForm(await request('GET', `${base}/form`, undefined, { 'x-session': session }));
+      submitError = 'This document was changed in the meantime. Please check it again; your entries are kept.';
+      toast(submitError, 'error');
+    } catch (e) {
+      sendFailed(e);
+    }
+  }
+
   function sendFailed(e: unknown) {
+    if (e instanceof ApiError && e.code === 'template_changed') {
+      void reloadChanged();
+      return;
+    }
     if (e instanceof ApiError && e.status === 401) {
       sessionStorage.removeItem(sessionKey);
       session = '';
@@ -301,7 +322,7 @@
     if (!values) return;
     preparing = true;
     try {
-      const blob = await request<Blob>('POST', `${base}/preview.pdf`, { values }, { 'x-session': session });
+      const blob = await request<Blob>('POST', `${base}/preview.pdf`, { values, pdf_sha256: form!.template.pdf_sha256 }, { 'x-session': session });
       const task = await openPdfBlob(blob);
       if (closed) { await task.destroy(); return; }
       reviewTask = task;
@@ -330,7 +351,7 @@
     if (!values) return;
     submitting = true;
     try {
-      const f = await request('POST', `${base}/submit`, { values }, { 'x-session': session });
+      const f = await request('POST', `${base}/submit`, { values, pdf_sha256: form!.template.pdf_sha256 }, { 'x-session': session });
       closeReview();
       await loadForm(f);
       justSubmitted = true;
